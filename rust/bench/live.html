@@ -1,0 +1,51 @@
+<!doctype html><html id="dark"><meta charset="utf-8">
+<style>
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:#111; color:#eee; }
+  #HeaderLayout, #GiftMenuLayout, #BottomLayout, #RightBackgroundLayout, #RightPanelLayout {
+    position:absolute; background:#343942;
+  }
+  #HeaderLayout { left:0; top:0; width:100%; height:36px; }
+  #BottomLayout, #GiftMenuLayout { left:0; bottom:0; width:100%; height:24px; }
+  #RightPanelLayout { right:0; top:36px; width:100px; height:calc(100% - 60px); }
+  #ContainerBackgroundLayout { position:absolute; left:0; top:36px; width:70%; height:calc(100% - 60px); }
+  #LeftBackgroundLayout { width:100%; height:100%; }
+  #PlayerLayout { width:100%; height:100%; }
+  .__livingPlayer__ { width:100%; height:100%; background:#246a4b; }
+  [data-anchor-id="living-basic-player"] { width:100%; height:100%; }
+</style>
+<div id="HeaderLayout">直播主播栏</div>
+<div id="ContainerBackgroundLayout"><div id="LeftBackgroundLayout">
+  <div id="PlayerLayout"><div class="__livingPlayer__">
+    <div data-anchor-id="living-basic-player">测试直播画面</div>
+  </div></div>
+</div></div>
+<div id="RightBackgroundLayout"></div><div id="RightPanelLayout">聊天区</div>
+<div id="BottomLayout">底部信息</div><div id="GiftMenuLayout">礼物栏</div>
+<script>
+const report = value => window.chrome.webview.postMessage('bench:' + value);
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const controls = ['HeaderLayout', 'GiftMenuLayout', 'BottomLayout', 'RightPanelLayout', 'RightBackgroundLayout'];
+async function waitFor(check, reason) {
+  for (let count = 0; count < 50; ++count) {
+    if (check()) return;
+    await delay(100);
+  }
+  throw new Error(reason);
+}
+async function run() {
+  await waitFor(() => {
+    const player = document.querySelector('[data-anchor-id="living-basic-player"]').getBoundingClientRect();
+    return innerWidth > innerHeight && Math.abs(player.width - innerWidth) < 2
+      && Math.abs(player.height - innerHeight) < 2 && player.top === 0
+      && controls.every(id => getComputedStyle(document.getElementById(id)).display === 'none');
+  }, 'live layout or landscape transition failed');
+  report('live:true');
+  await delay(1800);
+  document.querySelector('.__livingPlayer__').className = 'finishedPlayer';
+  await waitFor(() => innerWidth < innerHeight && !document.getElementById('__boniuLiveStyle')
+    && controls.every(id => getComputedStyle(document.getElementById(id)).display !== 'none'),
+    'feed layout or portrait transition failed');
+  report('feed:true');
+}
+run().catch(error => report('error:' + error.message));
+</script></html>

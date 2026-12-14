@@ -1,0 +1,39 @@
+<!doctype html><html id="dark"><meta charset="utf-8">
+<style>
+  html, body, #playing { margin:0; width:100%; height:100%; overflow:hidden; background:#111; }
+  #douyin-header { position:absolute; top:12px; left:12px; color:white; background:#17181b; padding:6px; }
+  #manual { display:none; }
+</style>
+<video id="playing" muted playsinline loop src="data:video/mp4;base64,VIDEO_BASE64"></video>
+<video id="manual" muted></video><header id="douyin-header">波妞摸鱼 · 播放测试</header>
+<script>
+const report = text => chrome.webview.postMessage('bench:' + text);
+const video = document.getElementById('playing');
+const manual = document.getElementById('manual');
+manual.src = video.src;
+manual.addEventListener('play', () => report('error:manual play'));
+video.addEventListener('error', () => report('error:decode ' + video.error.code));
+let pending = 0;
+video.addEventListener('pause', () => {
+  video.cancelVideoFrameCallback(pending);
+  report('paused');
+});
+video.addEventListener('play', () => {
+  pending = video.requestVideoFrameCallback((now, frame) => {
+    if (!video.paused && !document.hidden) {
+      report(`frame:${performance.timeOrigin + frame.presentationTime}:${frame.width}x${frame.height}`);
+    }
+  });
+});
+const header = document.getElementById('douyin-header');
+new MutationObserver(() => {
+  report('clean:' + (getComputedStyle(header).display === 'none'));
+}).observe(document.head, { subtree:true, childList:true });
+setInterval(() => {
+  if (video.paused || document.hidden) return;
+  const quality = video.getVideoPlaybackQuality();
+  report(`quality:${quality.totalVideoFrames}:${quality.droppedVideoFrames}:${innerWidth}x${innerHeight}`);
+}, 2000);
+report('runtime:' + navigator.userAgent);
+video.play().catch(error => report('error:' + error.name));
+</script></html>

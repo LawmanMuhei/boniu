@@ -43,9 +43,22 @@
 - Windows 10 / Windows 11，支持 64 位和 32 位系统。
 - 不支持 Windows 7、Windows 8 或 Windows 8.1，也不提供这些系统的兼容版本。
 - Microsoft Edge WebView2 Runtime。正常更新的 Windows 10/11 和 Microsoft Edge 通常已自带。
-- 不需要安装 Node.js、Electron、Visual Studio 或 .NET SDK。
+- 运行应用无需安装 Node.js、Electron、Visual Studio 或 .NET SDK。Rust 源码构建所需工具见下文。
 
 ## 构建
+
+### Rust 2.0
+
+Rust 原生实现位于 `rust/`，使用 Rust MSVC 工具链和 Windows SDK 构建。构建 x86 版本前，需要安装 `i686-pc-windows-msvc` 目标。
+
+```powershell
+.\rust\build.ps1 -Platform x64
+.\rust\build.ps1 -Platform x86
+```
+
+生成的本地程序位于 `artifacts\native\x64\boniu-native.exe` 和 `artifacts\native\x86\boniu-native.exe`。网页由系统 Microsoft Edge WebView2 Runtime 渲染，设置保存在 `%LOCALAPPDATA%\BoniuNative`。
+
+### C# 1.x
 
 在 PowerShell 中运行：
 

@@ -1,0 +1,320 @@
+use super::{http, verify, Candidate, Result, Version, ASSET, CURRENT, MAX_EXE};
+use crate::config::Config;
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+    process::{self, Child, Command},
+    thread,
+    time::{Duration, SystemTime},
+};
+use windows::{
+    core::{Owned, HSTRING, PWSTR},
+    Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Storage::FileSystem::{
+            FileDispositionInfo, MoveFileExW, SetFileInformationByHandle, DELETE,
+            FILE_DISPOSITION_INFO, FILE_GENERIC_WRITE, MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_WRITE_THROUGH,
+        },
+        System::{Com::CoCreateGuid, Threading::*},
+    },
+};
+
+const HEALTH: &str = "--update-health-token";
+const HELPER: &str = "--update-helper";
+pub(super) const ROLLED_BACK: &str = "--update-rolled-back";
+const INSTALL: &str = "无法准备安装，请检查目录写入权限";
+const INVALID: &str = "更新助手参数错误";
+const START: &str = "启动更新助手失败，请重试";
+
+fn helper_path(root: &Path) -> PathBuf {
+    root.join("Updates").join(format!("install-{ASSET}"))
+}
+
+fn event_name(token: &str) -> HSTRING {
+    HSTRING::from(format!(r"Local\BoniuNative.Update.{token}"))
+}
+
+fn token_valid(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn health_event() -> Option<Owned<HANDLE>> {
+    let mut args = env::args_os().skip(1);
+    if args.next()? != HEALTH {
+        return None;
+    }
+    let token = args.next()?.into_string().ok()?;
+    if !token_valid(&token) {
+        return None;
+    }
+    unsafe {
+        Some(Owned::new(
+            OpenEventW(EVENT_MODIFY_STATE, false, &event_name(&token)).ok()?,
+        ))
+    }
+}
+
+pub fn health_pending() -> bool {
+    health_event().is_some()
+}
+
+pub fn mark_healthy() {
+    if let Some(event) = health_event() {
+        unsafe {
+            let _ = SetEvent(*event);
+        }
+    }
+}
+
+fn wait_child(child: &mut Child, event: HANDLE, timeout: u32) -> bool {
+    let process = HANDLE(child.as_raw_handle());
+    let result = unsafe { WaitForMultipleObjects(&[event, process], false, timeout) };
+    if result == WAIT_OBJECT_0 {
+        return true;
+    }
+    // The only process we can stop is our own child, never a PID from a command line.
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+// Have the OS discard a partially downloaded executable even when the app
+// exits before the worker returns. Clear the disposition only after syncing.
+fn delete_on_close(file: &File, delete: bool) -> Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )
+    }
+    .map_err(|_| INSTALL)
+}
+
+pub(super) fn download(candidate: &Candidate) -> Result<()> {
+    let mut body = Vec::new();
+    http::get(&candidate.hash_url, 4096, &mut body)?;
+    let hash = verify::checksum(&body)?;
+    let token = format!(
+        "{:032x}",
+        unsafe { CoCreateGuid() }.map_err(|_| START)?.to_u128()
+    );
+    let target = env::current_exe().map_err(|_| INSTALL)?;
+    let staged = target.with_file_name(format!(".boniu-{token}.part"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode((FILE_GENERIC_WRITE | DELETE).0)
+        .open(&staged)
+        .map_err(|_| INSTALL)?;
+    let result = (|| {
+        delete_on_close(&file, true)?;
+        http::get(&candidate.asset_url, MAX_EXE, &mut file)?;
+        file.sync_all().map_err(|_| INSTALL)?;
+        delete_on_close(&file, false)?;
+        drop(file);
+        verify::executable(&staged, candidate.version, &hash)?;
+        let helper = helper_path(&Config::directory().ok_or(INSTALL)?);
+        fs::create_dir_all(helper.parent().ok_or(INSTALL)?).map_err(|_| INSTALL)?;
+        fs::copy(&target, &helper).map_err(|_| INSTALL)?;
+        let event = unsafe {
+            Owned::new(CreateEventW(None, false, false, &event_name(&token)).map_err(|_| START)?)
+        };
+        // The copy of the current (known-good) binary owns rollback. Only ask
+        // the UI to close once it has opened the original process and staged file.
+        let mut child = Command::new(&helper)
+            .arg(HELPER)
+            .arg(process::id().to_string())
+            .arg(candidate.version.to_string())
+            .arg(hash)
+            .arg(token)
+            .spawn()
+            .map_err(|_| START)?;
+        if !wait_child(&mut child, *event, 15_000) {
+            return Err(START);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+
+pub fn run_helper() -> bool {
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new(HELPER)) {
+        return false;
+    }
+    let Some(root) = Config::directory() else {
+        return true;
+    };
+    let result = run(&root, args.collect());
+    let log = root.join("logs");
+    let _ = fs::create_dir_all(&log);
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log.join("update-install.log"))
+    {
+        let _ = writeln!(
+            file,
+            "{:?} {}",
+            SystemTime::now(),
+            result.err().unwrap_or("更新成功")
+        );
+    }
+    true
+}
+
+fn run(root: &Path, args: Vec<OsString>) -> Result<()> {
+    let [pid, version, hash, token] = args.as_slice() else {
+        return Err(INVALID);
+    };
+    let pid = pid.to_string_lossy().parse::<u32>().map_err(|_| INVALID)?;
+    let version = Version::parse(&version.to_string_lossy()).ok_or(INVALID)?;
+    let token = token.to_str().filter(|t| token_valid(t)).ok_or(INVALID)?;
+    let hash = hash.to_str().ok_or(INVALID)?;
+    let helper = env::current_exe().map_err(|_| INVALID)?;
+    if helper != helper_path(root) || version <= Version::parse(CURRENT).ok_or(INVALID)? {
+        return Err(INVALID);
+    }
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let old = unsafe { Owned::new(OpenProcess(access, false, pid).map_err(|_| INVALID)?) };
+    let mut path = vec![0u16; 32768];
+    let mut length = path.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            *old,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .map_err(|_| INVALID)?;
+    let target = PathBuf::from(OsString::from_wide(&path[..length as usize]));
+    if target == helper || verify::sha256(&target)? != verify::sha256(&helper)? {
+        return Err(INVALID);
+    }
+    let staged = target.with_file_name(format!(".boniu-{token}.part"));
+    verify::executable(&staged, version, hash)?;
+    let event = unsafe {
+        Owned::new(
+            OpenEventW(
+                EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                &event_name(token),
+            )
+            .map_err(|_| INVALID)?,
+        )
+    };
+    unsafe { SetEvent(*event) }.map_err(|_| START)?;
+    if unsafe { WaitForSingleObject(*old, 30000) } != WAIT_OBJECT_0 {
+        let _ = fs::remove_file(staged);
+        return Err("旧版本未能在 30 秒内退出");
+    }
+    let result = (|| {
+        verify::executable(&staged, version, hash)?;
+        replace_and_check(root, &target, &staged, token, || {
+            let Ok(mut child) = Command::new(&target).arg(HEALTH).arg(token).spawn() else {
+                return false;
+            };
+            wait_child(&mut child, *event, 30000)
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+        if verify::sha256(&target)? == verify::sha256(&helper)? {
+            Command::new(target)
+                .arg(ROLLED_BACK)
+                .spawn()
+                .map_err(|_| "已恢复旧版，请手动启动")?;
+        }
+    }
+    result
+}
+
+fn replace(source: &Path, target: &Path) -> Result<()> {
+    let from = HSTRING::from(source.as_os_str());
+    let to = HSTRING::from(target.as_os_str());
+    for _ in 0..20 {
+        if unsafe {
+            MoveFileExW(
+                &from,
+                &to,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .is_ok()
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("替换文件失败，请检查文件占用")
+}
+
+pub(super) fn replace_and_check(
+    root: &Path,
+    target: &Path,
+    staged: &Path,
+    token: &str,
+    healthy: impl FnOnce() -> bool,
+) -> Result<()> {
+    let backup = target.with_file_name(format!(".boniu-{token}.bak"));
+    let settings = root.join("settings.json");
+    let folder = root.join("Backups");
+    let saved = folder.join(format!("settings-before-update-{token}.json"));
+    if settings.try_exists().map_err(|_| INSTALL)? {
+        fs::create_dir_all(&folder).map_err(|_| INSTALL)?;
+        fs::copy(&settings, &saved).map_err(|_| INSTALL)?;
+        retain_settings_backups(&folder, &saved);
+    }
+    fs::copy(target, &backup).map_err(|_| INSTALL)?;
+    if let Err(error) = replace(staged, target) {
+        let _ = fs::remove_file(backup);
+        return Err(error);
+    }
+    if healthy() {
+        let _ = fs::remove_file(backup);
+        return Ok(());
+    }
+    replace(&backup, target)?;
+    if saved.is_file() {
+        let temp = root.join(format!("settings-{token}.tmp"));
+        fs::copy(&saved, &temp).map_err(|_| "已恢复旧版，配置恢复失败")?;
+        replace(&temp, &settings)?;
+    }
+    Err("新版启动失败，已恢复旧版")
+}
+
+fn retain_settings_backups(folder: &Path, saved: &Path) {
+    let Ok(files) = fs::read_dir(folder) else {
+        return;
+    };
+    let mut older: Vec<_> = files
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name();
+            let token = name
+                .to_str()?
+                .strip_prefix("settings-before-update-")?
+                .strip_suffix(".json")?;
+            if file.path() == saved || !token_valid(token) {
+                return None;
+            }
+            Some((file.metadata().ok()?.modified().ok()?, file.path()))
+        })
+        .collect();
+    older.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (_, path) in older.into_iter().skip(2) {
+        let _ = fs::remove_file(path);
+    }
+}
