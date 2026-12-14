@@ -4,58 +4,104 @@ param(
     [string]$OutputRoot = 'artifacts/verification',
     [switch]$SkipBuild,
     [switch]$SkipRegression,
-    [int]$TimeoutSeconds = 90
+    [ValidateRange(1, 2147483)][int]$TimeoutSeconds = 90
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-if (-not $SkipBuild) {
-    & (Join-Path $PSScriptRoot 'build.ps1') -Platform $Platform -OutputRoot $OutputRoot -TestsOnly -SkipSigning
+$root = [IO.Path]::GetFullPath($OutputRoot, $projectRoot)
+if (!$root.StartsWith($projectRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Test output must stay inside the project.'
 }
-$root = [IO.Path]::GetFullPath((Join-Path $projectRoot $OutputRoot))
-if (-not $root.StartsWith($projectRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Test output must stay inside the project.' }
-$suffix = if ($Platform -eq 'x86') { '-x86' } else { '' }
-$name = ([char]0x6CE2).ToString() + ([char]0x599E).ToString() + ([char]0x6478).ToString() + ([char]0x9C7C).ToString()
-$exe = Join-Path $root ("build\$Platform\$name.Tests$suffix.exe")
-if (-not (Test-Path -LiteralPath $exe)) { throw "Missing test executable: $exe" }
-$cases = @('--self-test', '--smoke-test', '--live-smoke-test', '--settings-smoke-test')
-if (-not $SkipRegression) { $cases += '--regression-test' }
-$results = @()
-foreach ($case in $cases) {
-    $start = [Diagnostics.ProcessStartInfo]::new($exe, $case)
+$build = Join-Path $root "build/$Platform"
+$unit = Join-Path $build 'boniu-native-tests.exe'
+$window = Join-Path $build 'benchmark.exe'
+if (!$SkipBuild) {
+    $target = if ($Platform -eq 'x64') { 'x86_64-pc-windows-msvc' } else { 'i686-pc-windows-msvc' }
+    $compiled = & cargo test --manifest-path "$projectRoot/rust/Cargo.toml" --locked --target $target --no-run --message-format=json-render-diagnostics
+    if ($LASTEXITCODE) { throw "Rust test build failed for $Platform" }
+    $testBinary = $compiled | ConvertFrom-Json | Where-Object {
+        $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'boniu-native' -and $_.profile.test -and $_.executable
+    }
+    if (@($testBinary).Count -ne 1) { throw 'Expected one Rust test executable.' }
+    $null = New-Item -ItemType Directory -Force -Path $build
+    Copy-Item -LiteralPath $testBinary.executable -Destination $unit -Force
+    $null = & "$projectRoot/rust/build.ps1" -Platform $Platform -Benchmark
+    Copy-Item -LiteralPath "$projectRoot/artifacts/native/$Platform/benchmark.exe" -Destination $window -Force
+}
+
+$cases = @('unit')
+if (!$SkipRegression) { $cases += 'live' }
+$results = foreach ($case in $cases) {
+    $live = $case -eq 'live'
+    $testData = $null
+    $start = [Diagnostics.ProcessStartInfo]::new($unit)
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
-    $start.WorkingDirectory = Split-Path -Parent $exe
+    $start.WorkingDirectory = $build
+    if ($live) {
+        $testData = (New-Item -ItemType Directory -Path "$root/live-$Platform-$([guid]::NewGuid().ToString('N'))").FullName
+        Copy-Item -LiteralPath "$projectRoot/rust/bench/live.html" -Destination "$testData/fixture.html"
+        $start.FileName = $window
+        $start.ArgumentList.Add('--window-smoke')
+        $start.Environment['BONIU_BENCH_DIR'] = $testData
+        $start.Environment['TEMP'] = $testData
+        $start.Environment['TMP'] = $testData
+    }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $process = [Diagnostics.Process]::Start($start)
-    $testPid = $process.Id
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-    $timedOut = -not $process.WaitForExit($TimeoutSeconds * 1000)
-    if ($timedOut) {
-        # Only terminate the exact test process started by this runner; never target a name/user app.
-        $process.Kill()
-        $process.WaitForExit()
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $events = ''
+        if ($live) {
+            # The local page reports each transition after verifying the player and controls.
+            while (!$process.WaitForExit(50) -and $timer.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+                if (!(Test-Path -LiteralPath "$testData/events.txt")) { continue }
+                $events = Get-Content -LiteralPath "$testData/events.txt" -Raw -Encoding utf8
+                if ($events -match 'bench:feed:true|error:') {
+                    $process.Refresh()
+                    if ($process.CloseMainWindow()) { break }
+                }
+            }
+        }
+        $remaining = [Math]::Max(0L, $TimeoutSeconds * 1000 - $timer.ElapsedMilliseconds)
+        $timedOut = !$process.WaitForExit([int]$remaining)
+        if ($timedOut) {
+            $process.Kill($true)
+            $process.WaitForExit()
+        }
+        $exitCode = if ($timedOut) { -1 } else { $process.ExitCode }
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        if ($live) {
+            if (Test-Path -LiteralPath "$testData/events.txt") { $events = Get-Content -LiteralPath "$testData/events.txt" -Raw -Encoding utf8 }
+            $stdout += $events
+            if ($events -match 'error:' -or $events -notmatch '(?s)bench:live:true.*bench:feed:true') {
+                $stderr += 'Live layout and portrait restoration did not both succeed.'
+                if ($exitCode -eq 0) { $exitCode = 1 }
+            }
+        }
+        Write-Host "$case exit=$exitCode elapsed=$($timer.ElapsedMilliseconds)ms"
+        if ($stdout) { Write-Host $stdout.Trim() }
+        if ($stderr) { Write-Host $stderr.Trim() }
+        [ordered]@{
+            case = $case
+            platform = $Platform
+            exitCode = $exitCode
+            timedOut = $timedOut
+            elapsedMs = $timer.ElapsedMilliseconds
+            stdout = $stdout
+            stderr = $stderr
+            dataDirectory = $testData
+        }
+    } finally {
+        if (!$process.HasExited) { $process.Kill($true) }
+        $process.Dispose()
     }
-    $exitCode = if ($timedOut) { -1 } else { $process.ExitCode }
-    $stdout = $stdoutTask.GetAwaiter().GetResult()
-    $stderr = $stderrTask.GetAwaiter().GetResult()
-    $timer.Stop()
-    $testData = Join-Path ([IO.Path]::GetTempPath()) "MiniViewWebView2Smoke\$testPid"
-    $record = [ordered]@{ case = $case; platform = $Platform; exitCode = $exitCode; timedOut = $timedOut; elapsedMs = $timer.ElapsedMilliseconds; stdout = $stdout; stderr = $stderr; dataDirectory = $testData }
-    $results += [pscustomobject]$record
-    Write-Host "$case exit=$exitCode elapsed=$($timer.ElapsedMilliseconds)ms"
-    if ($stdout) { Write-Host $stdout.Trim() }
-    if ($stderr) { Write-Host $stderr.Trim() }
-    $report = Join-Path $testData 'regression.json'
-    if (Test-Path -LiteralPath $report) { Copy-Item -LiteralPath $report -Destination (Join-Path $root "regression-$Platform.json") -Force }
-    $image = Join-Path $testData 'settings-fixture.png'
-    if (Test-Path -LiteralPath $image) { Copy-Item -LiteralPath $image -Destination (Join-Path $root "settings-$Platform.png") -Force }
-    $process.Dispose()
 }
 $reportPath = Join-Path $root "tests-$Platform.json"
-[IO.File]::WriteAllText($reportPath, (ConvertTo-Json -InputObject $results -Depth 8) + "`n", [Text.UTF8Encoding]::new($false))
+ConvertTo-Json -InputObject @($results) -Depth 8 | Set-Content -LiteralPath $reportPath -Encoding utf8NoBOM
 Write-Host "REPORT=$reportPath"
-if (@($results | Where-Object { $_.exitCode -ne 0 }).Count -gt 0) { exit 1 }
-exit 0
+if (@($results | Where-Object { $_.exitCode -ne 0 }).Count) { throw "Rust tests failed for $Platform" }

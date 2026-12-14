@@ -186,75 +186,63 @@ function Measure-Toggles($App) {
     $App.Report.restoreP95Ms = @($restore | Sort-Object)[$p95]
 }
 
-$apps = [Collections.Generic.List[object]]::new()
+$dir = New-Item -ItemType Directory -Path "$run/Rust"
+[IO.File]::WriteAllText("$dir/fixture.html", $html, [Text.UTF8Encoding]::new($false))
+$start = @{
+    FilePath = "$root/$Platform/benchmark.exe"
+    Environment = @{ BONIU_BENCH_DIR = $dir.FullName; TEMP = $dir.FullName; TMP = $dir.FullName }
+    WindowStyle = 'Hidden'
+    PassThru = $true
+}
+$app = [pscustomobject]@{
+    Name = 'Rust'
+    Process = $null
+    Events = "$dir/events.txt"
+    Hwnd = [IntPtr]::Zero
+    Report = [ordered]@{ name = 'Rust'; platform = $Platform; videoSha256 = $videoHash }
+}
+$app.Process = Start-Process @start
 try {
-    foreach ($name in 'Rust', 'CSharp') {
-        $dir = New-Item -ItemType Directory -Path "$run/$name"
-        [IO.File]::WriteAllText("$dir/fixture.html", $html, [Text.UTF8Encoding]::new($false))
-        $start = @{
-            FilePath = "$root/$Platform/benchmark.exe"
-            Environment = @{ BONIU_BENCH_DIR = $dir.FullName; TEMP = $dir.FullName; TMP = $dir.FullName }
-            WindowStyle = 'Hidden'
-            PassThru = $true
-        }
-        if ($name -eq 'CSharp') {
-            $start.FilePath = "$root/baseline/build/$Platform/Baseline.exe"
-            $start.ArgumentList = '--regression-test'
-        }
-        $process = Start-Process @start
-        $app = [pscustomobject]@{
-            Name = $name; Process = $process; Events = "$dir/events.txt"; Hwnd = [IntPtr]::Zero
-            Report = [ordered]@{ name = $name; platform = $Platform; videoSha256 = $videoHash }
-        }
-        $apps.Add($app)
-        $startMs = ($process.StartTime.ToUniversalTime().Ticks - [DateTime]::UnixEpoch.Ticks) / 10000.0
-        $window = Wait-EventLine $app 'window:'
-        $app.Hwnd = [IntPtr][long]$window.Split(':')[1]
-        $app.Report.windowMs = [Math]::Round([long]$window.Split(' ')[0] / 1000 - $startMs, 2)
-        $center = [int]([BenchWindow]::GetSystemMetrics(0) / 2)
-        $left = if ($name -eq 'CSharp') { [Math]::Max(0, $center - 435) } else { $center + 15 }
-        $null = [BenchWindow]::SetWindowPos($app.Hwnd, 0, $left, 16, 0, 0, 0x15)
-        if (![BenchWindow]::IsWindowVisible($app.Hwnd)) { throw "$name is hidden" }
-        $frame = Wait-EventLine $app 'bench:frame:'
-        $app.Report.firstFrameMs = [Math]::Round([double]$frame.Split(':')[2] - $startMs, 2)
-        $app.Report.videoSize = $frame.Split(':')[3]
-        $app.Report.runtime = (Wait-EventLine $app 'bench:runtime:').Split(':', 3)[2]
-        $app.Report.viewport = (Wait-EventLine $app 'bench:quality:').Split(':')[-1]
-        Write-Host "$name ready, first frame $($app.Report.firstFrameMs) ms"
-    }
-    foreach ($field in 'runtime', 'videoSize', 'viewport') {
-        if ($apps[0].Report[$field] -ne $apps[1].Report[$field]) { throw "Mismatched $field" }
-    }
-    $initial = @{}
-    foreach ($app in $apps) { $initial[$app.Name] = Get-Sample $app }
+    $startMs = ($app.Process.StartTime.ToUniversalTime().Ticks - [DateTime]::UnixEpoch.Ticks) / 10000.0
+    $window = Wait-EventLine $app 'window:'
+    $app.Hwnd = [IntPtr][long]$window.Split(':')[1]
+    $app.Report.windowMs = [Math]::Round([long]$window.Split(' ')[0] / 1000 - $startMs, 2)
+    $center = [int]([BenchWindow]::GetSystemMetrics(0) / 2)
+    $null = [BenchWindow]::SetWindowPos($app.Hwnd, 0, $center + 15, 16, 0, 0, 0x15)
+    if (![BenchWindow]::IsWindowVisible($app.Hwnd)) { throw 'Rust is hidden' }
+    $frame = Wait-EventLine $app 'bench:frame:'
+    $app.Report.firstFrameMs = [Math]::Round([double]$frame.Split(':')[2] - $startMs, 2)
+    $app.Report.videoSize = $frame.Split(':')[3]
+    $app.Report.runtime = (Wait-EventLine $app 'bench:runtime:').Split(':', 3)[2]
+    $app.Report.viewport = (Wait-EventLine $app 'bench:quality:').Split(':')[-1]
+    Write-Host "Rust ready, first frame $($app.Report.firstFrameMs) ms"
+
+    $initial = Get-Sample $app
     $duration = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Seconds 6
-        foreach ($app in $apps) {
-            $sample = Get-Sample $app
-            if ($app.Report.latest -and $sample.Frames -le $app.Report.latest.totalVideoFrames) {
-                throw "$($app.Name) stopped submitting video frames during playback"
-            }
-            $delta = Get-Delta $app $initial[$app.Name] $sample
-            if (!$app.Report.playing) { $app.Report.playing = $delta }
-            $app.Report.latest = $delta
+        $sample = Get-Sample $app
+        if ($app.Report.latest -and $sample.Frames -le $app.Report.latest.totalVideoFrames) {
+            throw 'Rust stopped submitting video frames during playback'
         }
-        $apps.Report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$run/report.json" -Encoding utf8NoBOM
+        $delta = Get-Delta $app $initial $sample
+        if (!$app.Report.playing) { $app.Report.playing = $delta }
+        $app.Report.latest = $delta
+        $app.Report | ConvertTo-Json -AsArray -Depth 6 | Set-Content -LiteralPath "$run/report.json" -Encoding utf8NoBOM
         if ($PlaybackSeconds -le $duration.Elapsed.TotalSeconds) { break }
         $remaining = [Math]::Max(0, $PlaybackSeconds - $duration.Elapsed.TotalSeconds - 6)
         Start-Sleep -Seconds ([Math]::Min(52, $remaining))
     } while ($true)
-    foreach ($app in $apps) {
-        Measure-Toggles $app
-        $apps.Report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$run/report.json" -Encoding utf8NoBOM
-        Write-Host "$($app.Name) hide P95 $($app.Report.hideP95Ms) ms, frame P95 $($app.Report.restoreP95Ms) ms"
-    }
+    Measure-Toggles $app
+    $app.Report | ConvertTo-Json -AsArray -Depth 6 | Set-Content -LiteralPath "$run/report.json" -Encoding utf8NoBOM
+    Write-Host "Rust hide P95 $($app.Report.hideP95Ms) ms, frame P95 $($app.Report.restoreP95Ms) ms"
 } finally {
-    foreach ($app in $apps) {
+    try {
         if (!$app.Process.HasExited) {
             try { $null = Send-WindowCommand $app 0 } catch { Write-Warning $_ }
             if (!$app.Process.WaitForExit(4000)) { $app.Process.Kill($true) }
         }
+    } finally {
         $app.Process.Dispose()
     }
 }

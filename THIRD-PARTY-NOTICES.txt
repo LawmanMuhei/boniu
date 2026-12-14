@@ -1,6 +1,6 @@
-波妞摸鱼 uses Microsoft Edge WebView2 SDK binaries.
+波妞摸鱼 statically links the Microsoft Edge WebView2 Loader supplied by webview2-com-sys 0.39.1.
 
-Microsoft.Web.WebView2 package version: 1.0.4191.47
+Microsoft.Web.WebView2 SDK version: 1.0.3800.47
 Package license: see the LICENSE.txt distributed inside the NuGet package.
 Package source: https://www.nuget.org/packages/Microsoft.Web.WebView2/
 

@@ -25,7 +25,7 @@ pub enum Action {
     Close,
 }
 
-// Right to left, using the same Segoe MDL2 glyphs as the WinForms toolbar.
+// Segoe MDL2 glyphs, ordered from right to left.
 const BUTTONS: [(Action, u16); 9] = [
     (Action::Close, 0xe8bb),
     (Action::Hide, 0xe70d),

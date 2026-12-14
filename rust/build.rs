@@ -26,14 +26,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RC");
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=../assets/boniu-moyu.ico");
-    println!("cargo:rerun-if-changed=../app.manifest");
+    println!("cargo:rerun-if-changed=app.manifest");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let resource = output.join("boniu.res");
     let version = env!("CARGO_PKG_VERSION");
-    let manifest = fs::read_to_string("../app.manifest").unwrap();
-    let identity = manifest.lines().find(|line| line.contains("<assemblyIdentity ")).unwrap();
-    let native = format!(r#"  <assemblyIdentity version="{version}.0" name="Boniu.Native" />"#);
-    fs::write(output.join("native.manifest"), manifest.replace(identity, &native)).unwrap();
+    let manifest = include_str!("app.manifest").replace("VERSION_STRING", version);
+    fs::write(output.join("native.manifest"), manifest).unwrap();
     let rc = fs::read_to_string("app.rc").unwrap()
         .replace("VERSION_NUMBERS", &version.replace('.', ","))
         .replace("VERSION_STRING", version);

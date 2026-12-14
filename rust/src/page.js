@@ -1,7 +1,7 @@
 (() => {
   if (window !== window.top) return;
 
-  // Keep the player and virtual list in Douyin's own layout, as in PageScripts.cs.
+  // Keep the player and virtual list in Douyin's own layout.
   const base = `div[aria-label="上一条"],div[aria-label="下一条"],
     [class*="switch-btn"],[class*="switchBtn"],[class*="arrow-left"],
     [class*="arrow-right"],[class*="slideArrow"],[class*="slide-arrow"]

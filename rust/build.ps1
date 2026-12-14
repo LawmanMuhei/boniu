@@ -16,15 +16,3 @@ foreach ($variant in 'boniu-native', 'benchmark') {
     Copy-Item -LiteralPath "$targetDir/$target/release/boniu-native.exe" -Destination "$out/$variant.exe" -Force
 }
 Get-Item -LiteralPath "$out/boniu-native.exe" | Select-Object FullName,Length
-if (!$Benchmark) { return }
-
-# Reuse the project's compiler, SDK checks, manifest, source list and release flags.
-& {
-    . "$root/scripts/build.ps1" -OutputRoot 'artifacts/native/baseline' -SkipSigning -Platform $Platform
-    $sources = @($appSources | Where-Object { [IO.Path]::GetFileName($_) -ne 'MainForm.Regression.cs' })
-    $sources += (Resolve-Path -LiteralPath "$projectRoot/rust/bench/Baseline.cs").Path
-    & $compiler /nologo /codepage:65001 /optimize+ /debug- "/platform:$Platform" /target:winexe `
-        "/win32manifest:$manifestPath" "/out:$buildRoot/Baseline.exe" $referenceArguments $sources
-    if ($LASTEXITCODE) { throw 'C# benchmark compilation failed' }
-    Copy-Item -LiteralPath "$projectRoot/app.config" -Destination "$buildRoot/Baseline.exe.config" -Force
-}
