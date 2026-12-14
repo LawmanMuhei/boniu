@@ -43,30 +43,36 @@ fn token_valid(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn health_event() -> Option<Owned<HANDLE>> {
+fn health_token() -> Option<String> {
     let mut args = env::args_os().skip(1);
     if args.next()? != HEALTH {
         return None;
     }
     let token = args.next()?.into_string().ok()?;
-    if !token_valid(&token) {
-        return None;
-    }
-    unsafe {
-        Some(Owned::new(
-            OpenEventW(EVENT_MODIFY_STATE, false, &event_name(&token)).ok()?,
-        ))
-    }
+    token_valid(&token).then_some(token)
 }
 
 pub fn health_pending() -> bool {
-    health_event().is_some()
+    health_token().is_some()
 }
 
 pub fn mark_healthy() {
-    if let Some(event) = health_event() {
+    if let Some(token) = health_token() {
+        report_startup(&token, &env::temp_dir());
+    }
+}
+
+fn report_startup(token: &str, temp: &Path) {
+    if let Ok(event) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &event_name(token)) } {
+        let event = unsafe { Owned::new(event) };
         unsafe {
             let _ = SetEvent(*event);
+        }
+    } else {
+        // The 1.x installer waits for this file before it discards its backup.
+        let marker = temp.join(format!("boniu-update-{token}.healthy"));
+        if let Ok(mut file) = File::create_new(marker) {
+            let _ = write!(file, "{CURRENT}.0");
         }
     }
 }
@@ -316,5 +322,28 @@ fn retain_settings_backups(folder: &Path, saved: &Path) {
     older.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
     for (_, path) in older.into_iter().skip(2) {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_reports_to_the_waiting_installer() {
+        let token = format!("{:032x}", unsafe { CoCreateGuid() }.unwrap().to_u128());
+        let temp = env::temp_dir();
+        let marker = temp.join(format!("boniu-update-{token}.healthy"));
+
+        report_startup(&token, &temp);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), format!("{CURRENT}.0"));
+        fs::remove_file(&marker).unwrap();
+
+        let event = unsafe {
+            Owned::new(CreateEventW(None, false, false, &event_name(&token)).unwrap())
+        };
+        report_startup(&token, &temp);
+        assert_eq!(unsafe { WaitForSingleObject(*event, 0) }, WAIT_OBJECT_0);
+        assert!(!marker.exists());
     }
 }
