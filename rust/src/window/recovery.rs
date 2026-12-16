@@ -141,6 +141,7 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("显示窗口"));
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("隐藏窗口"));
             let _ = AppendMenuW(menu, MF_STRING, 3, w!("恢复工具栏并打开设置"));
+            let _ = AppendMenuW(menu, MF_STRING, 5, w!("恢复窗口位置"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, 4, w!("退出"));
             self.recovery.menu_open.set(true);
@@ -160,6 +161,10 @@ impl App {
                     self.schedule_save();
                 }
                 4 => { let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+                5 => {
+                    self.reset_position();
+                    self.restore();
+                }
                 _ => {}
             }
         }

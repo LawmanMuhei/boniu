@@ -1,7 +1,9 @@
 use crate::config::Config;
 use windows::Win32::{
     Foundation::{POINT, RECT},
-    Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL},
+    UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,21 +26,39 @@ impl Mode {
     }
 
     pub fn remember(self, settings: &mut Config, bounds: RECT) {
-        *match self {
-            Self::Mini => &mut settings.mini_bounds,
-            Self::Landscape => &mut settings.live_bounds,
-            Self::Normal => &mut settings.normal_bounds,
-        } = Some(bounds);
+        let (rect, scale) = match self {
+            Self::Mini => (&mut settings.mini_bounds, &mut settings.mini_dpi),
+            Self::Landscape => (&mut settings.live_bounds, &mut settings.live_dpi),
+            Self::Normal => (&mut settings.normal_bounds, &mut settings.normal_dpi),
+        };
+        *rect = Some(bounds);
+        *scale = monitor_dpi(bounds);
     }
 
     pub fn target(self, settings: &Config, current: RECT) -> RECT {
-        let saved = match self {
-            Self::Mini => settings.mini_bounds,
-            Self::Landscape => settings.live_bounds,
-            Self::Normal => settings.normal_bounds,
+        let (saved, dpi) = match self {
+            Self::Mini => (settings.mini_bounds, settings.mini_dpi),
+            Self::Landscape => (settings.live_bounds, settings.live_dpi),
+            Self::Normal => (settings.normal_bounds, settings.normal_dpi),
         };
         let area = work_area(saved.unwrap_or(current));
+        let saved = saved.map(|bounds| rescale(bounds, dpi, monitor_dpi(area)));
         self.fit(saved, current, area)
+    }
+
+    pub fn centered(self, current: RECT) -> RECT {
+        let area = work_area(RECT { right: 1, bottom: 1, ..Default::default() });
+        let scaled = rescale(current, monitor_dpi(current), monitor_dpi(area));
+        let size = self.fit(Some(scaled), current, area);
+        let width = size.right - size.left;
+        let height = size.bottom - size.top;
+        let left = area.left + (area.right - area.left - width) / 2;
+        let top = area.top + (area.bottom - area.top - height) / 2;
+        RECT { left, top, right: left + width, bottom: top + height }
+    }
+
+    pub fn constrain(self, bounds: RECT) -> RECT {
+        self.fit(Some(bounds), bounds, work_area(bounds))
     }
 
     fn fit(self, saved: Option<RECT>, current: RECT, area: RECT) -> RECT {
@@ -67,6 +87,24 @@ impl Mode {
     }
 }
 
+fn monitor_dpi(bounds: RECT) -> u32 {
+    let (mut x, mut y) = (0, 0);
+    unsafe {
+        let monitor = MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() { x } else { 0 }
+    }
+}
+
+// Coordinates are virtual-desktop pixels. Only scale the dimensions. A zero
+// DPI comes from a pre-2.0.2 configuration or a monitor that just disappeared.
+fn rescale(mut bounds: RECT, from: u32, to: u32) -> RECT {
+    if from == 0 || to == 0 || from == to { return bounds; }
+    let scaled = |n: i32| ((i64::from(n) * i64::from(to) + i64::from(from / 2)) / i64::from(from)) as i32;
+    bounds.right = bounds.left + scaled(bounds.right - bounds.left);
+    bounds.bottom = bounds.top + scaled(bounds.bottom - bounds.top);
+    bounds
+}
+
 pub fn work_area(rect: RECT) -> RECT {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
@@ -87,6 +125,23 @@ pub fn contains(rect: RECT, point: POINT, margin: i32) -> bool {
 pub enum Side { Left, Right }
 
 impl Side {
+    pub fn shared_edge(self, area: RECT, y: i32) -> bool {
+        let x = match self { Self::Left => area.left - 1, Self::Right => area.right };
+        unsafe {
+            let other = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
+            !other.0.is_null() && other != MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST)
+        }
+    }
+
+    // Allow the window to cross a seam instead of clamping every overshoot
+    // to the first display and immediately docking on release.
+    pub fn crossing(rect: RECT, area: RECT) -> bool {
+        let side = if rect.left < area.left { Self::Left }
+            else if rect.right > area.right { Self::Right }
+            else { return false; };
+        side.shared_edge(area, (rect.top + rect.bottom) / 2)
+    }
+
     pub fn near(rect: RECT, area: RECT, threshold: i32) -> Option<Self> {
         let left = rect.left - area.left;
         let right = area.right - rect.right;
@@ -125,6 +180,17 @@ mod tests {
     use super::*;
     const AREA: RECT = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
     const WINDOW: RECT = RECT { left: -440, top: 30, right: -20, bottom: 790 };
+
+    #[test]
+    fn dpi_changes_scale_size_only_and_keep_legacy_bounds() {
+        let scaled = rescale(WINDOW, 96, 144);
+        assert_eq!(scaled, RECT { left: -440, top: 30, right: 190, bottom: 1170 });
+        assert_eq!(rescale(scaled, 144, 96), WINDOW);
+        assert_eq!(rescale(WINDOW, 0, 144), WINDOW);
+        assert_eq!(rescale(WINDOW, 120, 0), WINDOW);
+        let clamped = Mode::Normal.fit(Some(scaled), WINDOW, AREA);
+        assert_eq!(clamped, RECT { left: -630, top: 0, right: 0, bottom: 1040 });
+    }
 
     #[test]
     fn snap_clamps_overshoot_and_releases_immediately() {

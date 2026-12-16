@@ -1,15 +1,25 @@
 use super::{canvas::Canvas, App};
 use std::cell::Cell;
 use windows::{
-    core::Result,
+    core::{w, Result, PWSTR},
     Win32::{
-        Foundation::{COLORREF, POINT, RECT},
+        Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::{Direct2D::Common::D2D_RECT_F, Gdi::*},
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::{
+                InitCommonControlsEx, SetWindowTheme, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX,
+                TOOLTIPS_CLASSW, TTF_TRACK, TTF_TRANSPARENT, TTM_ADDTOOLW, TTM_SETTIPBKCOLOR,
+                TTM_SETTIPTEXTCOLOR, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP,
+                TTS_NOANIMATE, TTS_NOFADE, TTS_NOPREFIX, TTTOOLINFOW,
+            },
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
     },
 };
 
 pub const MOUSE_LEAVE: u32 = 0x02a3;
+pub const MOUSE_HOVER: u32 = 0x02a1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -38,12 +48,104 @@ const BUTTONS: [(Action, u16); 9] = [
     (Action::Reload, 0xe72c),
 ];
 
+impl Action {
+    fn hint(self, app: &App) -> String {
+        let config = app.config.borrow();
+        let (title, shortcut) = match self {
+            Self::Reload => ("刷新页面", None),
+            Self::Back if app.settings_open.get() => ("返回播放页面", None),
+            Self::Back => ("后退", None),
+            Self::Pin if config.pinned => ("取消置顶", None),
+            Self::Pin => ("窗口置顶", None),
+            Self::Mute if config.muted => ("恢复声音", Some(2)),
+            Self::Mute => ("静音", Some(2)),
+            Self::Clean if app.clean_active() => ("退出清爽模式", Some(3)),
+            Self::Clean => ("开启清爽模式", Some(3)),
+            Self::Settings if app.settings_open.get() => ("关闭设置", None),
+            Self::Settings => ("设置", None),
+            Self::Mini if config.mini => ("退出迷你小窗", Some(4)),
+            Self::Mini => ("迷你小窗", Some(4)),
+            Self::Chrome => ("隐藏工具栏", Some(1)),
+            Self::Hide if !app.can_restore() => ("请先设置显示快捷键或启用托盘", None),
+            Self::Hide => ("隐藏窗口", Some(0)),
+            Self::Close => ("退出程序", None),
+        };
+        let key = shortcut
+            .filter(|&i| app.hotkeys.available(i))
+            .and_then(|i| config.shortcuts[i]);
+        match key {
+            Some(key) => format!("{title}    {key}"),
+            None => title.into(),
+        }
+    }
+}
+
+// The owner destroys its popups during teardown. Keep the UTF-16 text allocated
+// until the tooltip is explicitly dismissed or the owner has been destroyed.
+struct Hint {
+    hwnd: HWND,
+    _text: Vec<u16>,
+}
+
+impl Hint {
+    unsafe fn show(owner: HWND, mut pos: POINT, title: &str) -> Option<Self> {
+        if !ClientToScreen(owner, &mut pos).as_bool() {
+            return None;
+        }
+        let init = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES,
+        };
+        if !InitCommonControlsEx(&init).as_bool() {
+            return None;
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            w!(""),
+            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX | TTS_NOANIMATE | TTS_NOFADE),
+            0,
+            0,
+            0,
+            0,
+            Some(owner),
+            None,
+            None,
+            None,
+        )
+        .ok()?;
+        let mut text: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        let info = TTTOOLINFOW {
+            // The V2 size also works without a common-controls v6 manifest.
+            cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+            uFlags: TTF_TRACK | TTF_TRANSPARENT,
+            hwnd: owner,
+            uId: 1,
+            lpszText: PWSTR(text.as_mut_ptr()),
+            ..Default::default()
+        };
+        let tool = Some(LPARAM(std::ptr::from_ref(&info) as isize));
+        if SendMessageW(hwnd, TTM_ADDTOOLW, None, tool).0 == 0 {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        }
+        let _ = SetWindowTheme(hwnd, w!(""), w!(""));
+        SendMessageW(hwnd, TTM_SETTIPBKCOLOR, Some(WPARAM(0x302c2c)), None);
+        SendMessageW(hwnd, TTM_SETTIPTEXTCOLOR, Some(WPARAM(0xf6f5f5)), None);
+        let xy = (pos.x & 0xffff) | (pos.y << 16);
+        SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(xy as isize)));
+        SendMessageW(hwnd, TTM_TRACKACTIVATE, Some(WPARAM(1)), tool);
+        Some(Self { hwnd, _text: text })
+    }
+}
+
 pub struct Toolbar {
     canvas: Cell<Option<Canvas>>,
     width: Cell<i32>,
     dpi: Cell<i32>,
     hover: Cell<Option<Action>>,
     pressed: Cell<Option<Action>>,
+    hint: Cell<Option<Hint>>,
     pub status: Cell<&'static str>,
 }
 
@@ -55,11 +157,15 @@ impl Toolbar {
             dpi: Cell::new(96),
             hover: Cell::new(None),
             pressed: Cell::new(None),
+            hint: Cell::new(None),
             status: Cell::new("正在加载…"),
         }
     }
 
     pub fn resize(&self, width: i32, dpi: i32) {
+        if self.width.get() != width || self.dpi.get() != dpi {
+            self.hide_hint();
+        }
         self.width.set(width);
         self.dpi.set(dpi);
     }
@@ -79,6 +185,24 @@ impl Toolbar {
 
     pub fn capture_active(&self) -> bool {
         self.pressed.get().is_some()
+    }
+
+    pub fn hide_hint(&self) {
+        if let Some(hint) = self.hint.take() {
+            unsafe {
+                let _ = DestroyWindow(hint.hwnd);
+            }
+        }
+        self.hover.set(None);
+    }
+
+    fn invalidate(&self, app: &App, action: Option<Action>) {
+        let Some(action) = action else { return };
+        if let Some(index) = BUTTONS.iter().position(|&(item, _)| item == action) {
+            unsafe {
+                let _ = InvalidateRect(Some(app.hwnd), Some(&self.bounds(index)), false);
+            }
+        }
     }
 
     pub fn height(&self) -> i32 {
@@ -109,38 +233,55 @@ impl Toolbar {
         })
     }
 
-    pub unsafe fn mouse(&self, app: &App, msg: u32, pos: POINT) -> Option<Action> {
+    pub unsafe fn mouse(&self, app: &App, msg: u32, mut pos: POINT) -> Option<Action> {
         let button = self.button(pos.x, pos.y);
         match msg {
             WM_LBUTTONDOWN if button.is_some() => {
+                self.hide_hint();
+                self.hover.set(button);
                 self.pressed.set(button);
                 SetCapture(app.hwnd);
+                self.invalidate(app, button);
             }
             WM_LBUTTONUP => {
-                let pressed = self.pressed.take();
-                if pressed.is_some() {
-                    let _ = ReleaseCapture();
-                }
-                app.redraw();
-                return pressed.filter(|_| pressed == button);
+                let pressed = self.pressed.take()?;
+                let _ = ReleaseCapture();
+                self.invalidate(app, Some(pressed));
+                return button.filter(|&action| pressed == action);
             }
-            WM_CAPTURECHANGED => self.pressed.set(None),
-            MOUSE_LEAVE => self.hover.set(None),
+            WM_CAPTURECHANGED => self.invalidate(app, self.pressed.take()),
+            MOUSE_LEAVE => {
+                self.invalidate(app, self.hover.get());
+                self.hide_hint();
+            }
+            MOUSE_HOVER
+                if app.visible.get() && self.hover.get() == button && !self.capture_active() =>
+            {
+                let action = button?;
+                self.hide_hint();
+                self.hover.set(button);
+                pos.y = self.height();
+                self.hint.set(Hint::show(app.hwnd, pos, &action.hint(app)));
+            }
             WM_MOUSEMOVE => {
-                if self.hover.replace(button) == button {
+                if self.hover.get() == button {
                     return None;
                 }
+                self.invalidate(app, self.hover.get());
+                self.hide_hint();
+                let action = button?;
+                self.hover.set(Some(action));
+                self.invalidate(app, button);
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
+                    dwFlags: TME_LEAVE | TME_HOVER,
                     hwndTrack: app.hwnd,
-                    ..Default::default()
+                    dwHoverTime: 350,
                 };
                 let _ = TrackMouseEvent(&mut track);
             }
             _ => return None,
         }
-        app.redraw();
         None
     }
 
@@ -154,7 +295,7 @@ impl Toolbar {
         }
     }
 
-    unsafe fn render(&self, app: &App, dc: HDC, mut dirty: RECT) -> Result<()> {
+    unsafe fn render(&self, app: &App, dc: HDC, dirty: RECT) -> Result<()> {
         const BACKGROUND: u32 = 0x201c1c;
         let mut area = RECT::default();
         GetClientRect(app.hwnd, &mut area)?;
@@ -172,21 +313,27 @@ impl Toolbar {
                 0
             };
             // The WebView child clips out the video. Only the exposed frame needs a fill.
-            dirty.top = dirty.top.max(area.bottom);
-            if dirty.top < dirty.bottom {
+            let frame = RECT {
+                top: dirty.top.max(area.bottom),
+                ..dirty
+            };
+            if frame.top < frame.bottom {
                 SetDCBrushColor(dc, COLORREF(BACKGROUND));
-                FillRect(dc, &dirty, HBRUSH(GetStockObject(DC_BRUSH).0));
+                FillRect(dc, &frame, HBRUSH(GetStockObject(DC_BRUSH).0));
             }
-            if area.bottom == 0 {
-                return Ok(());
-            }
+        }
+        let mut paint = RECT::default();
+        if !IntersectRect(&mut paint, &area, &dirty).as_bool() {
+            return Ok(());
         }
         let logo_size = self.layout_scale(22) as u32;
         let draw = |canvas: &mut Canvas| {
-            canvas.draw(dc, area, BACKGROUND, logo_size, |canvas| {
-                self.draw(app, canvas);
-                if app.settings_open.get() {
-                    app.settings.paint(app, canvas);
+            canvas.draw(dc, paint, BACKGROUND, logo_size, |canvas| {
+                if paint.top < self.height() {
+                    self.draw(app, canvas, paint);
+                }
+                if app.settings_open.get() && paint.bottom > self.height() {
+                    app.settings.paint(app, canvas, paint);
                 }
             })
         };
@@ -203,44 +350,24 @@ impl Toolbar {
         Ok(())
     }
 
-    fn draw(&self, app: &App, canvas: &Canvas) {
+    fn draw(&self, app: &App, canvas: &Canvas, dirty: RECT) {
         let dpi = self.layout_dpi();
         canvas.scale(dpi);
         let scale = dpi as f32 / 96.0;
-        let size = self.layout_scale(22);
-        let left = self.layout_scale(9);
-        let top = (self.height() - size) / 2;
-        canvas.logo(D2D_RECT_F {
-            left: left as f32 / scale,
-            top: top as f32 / scale,
-            right: (left + size) as f32 / scale,
-            bottom: (top + size) as f32 / scale,
-        });
-        let label = if !app.hotkeys.available(0) {
-            "托盘恢复"
-        } else if self.status.get().is_empty() {
-            "波妞摸鱼"
-        } else {
-            self.status.get()
-        };
         let first = self.bounds(BUTTONS.len() - 1);
-        let title = D2D_RECT_F {
-            left: self.layout_scale(38) as f32 / scale,
-            top: 0.0,
-            right: (first.left - self.grip()) as f32 / scale,
-            bottom: self.height() as f32 / scale,
-        };
-        let label: Vec<_> = label.encode_utf16().collect();
-        if canvas.label_fits(&label, title.right - title.left) {
-            canvas.text(title, &label, &canvas.caption, 0xccc6c6, DT_LEFT);
+        if dirty.left < first.left {
+            self.title(app, canvas, scale, first.left);
         }
 
         for (index, &(button, mut glyph)) in BUTTONS.iter().enumerate() {
             let r = self.bounds(index);
+            if r.left >= dirty.right || r.right <= dirty.left {
+                continue;
+            }
             let bounds = D2D_RECT_F {
-                left: r.left as f32 / scale,
+                left: (r.left + 1) as f32 / scale,
                 top: r.top as f32 / scale,
-                right: r.right as f32 / scale,
+                right: (r.right - 1) as f32 / scale,
                 bottom: r.bottom as f32 / scale,
             };
             let disabled = button == Action::Hide && !app.can_restore();
@@ -263,7 +390,9 @@ impl Toolbar {
                 } else {
                     0x484040
                 };
-                canvas.fill(bounds, color, 6.0);
+                canvas.fill(bounds, color, 7.0);
+            } else if active {
+                canvas.fill(bounds, 0x332e22, 7.0);
             }
             let color = if disabled {
                 0x655e5e
@@ -273,6 +402,35 @@ impl Toolbar {
                 0xe7e3e3
             };
             canvas.text(bounds, &[glyph], &canvas.symbols, color, DT_CENTER);
+        }
+    }
+
+    fn title(&self, app: &App, canvas: &Canvas, scale: f32, limit: i32) {
+        let size = self.layout_scale(22);
+        let left = self.layout_scale(9);
+        let top = (self.height() - size) / 2;
+        canvas.logo(D2D_RECT_F {
+            left: left as f32 / scale,
+            top: top as f32 / scale,
+            right: (left + size) as f32 / scale,
+            bottom: (top + size) as f32 / scale,
+        });
+        let label = if !app.hotkeys.available(0) {
+            "托盘恢复"
+        } else if self.status.get().is_empty() {
+            "波妞摸鱼"
+        } else {
+            self.status.get()
+        };
+        let title = D2D_RECT_F {
+            left: self.layout_scale(38) as f32 / scale,
+            top: 0.0,
+            right: (limit - self.grip()) as f32 / scale,
+            bottom: self.height() as f32 / scale,
+        };
+        let label: Vec<_> = label.encode_utf16().collect();
+        if canvas.label_fits(&label, title.right - title.left) {
+            canvas.text(title, &label, &canvas.caption, 0xccc6c6, DT_LEFT);
         }
     }
 }

@@ -2,20 +2,27 @@ use super::*;
 use geometry::{contains, work_area};
 
 impl App {
+    fn poll_pointer(&self, interval: u32) {
+        if self.pointer_interval.get() == interval { return; }
+        unsafe {
+            if interval == 0 {
+                let _ = KillTimer(Some(self.hwnd), AUTOHIDE_TIMER);
+            } else if SetTimer(Some(self.hwnd), AUTOHIDE_TIMER, interval, None) == 0 {
+                return;
+            }
+        }
+        self.pointer_interval.set(interval);
+    }
+
     pub(super) fn arm_pointer_timer(&self) {
         let config = self.config.borrow();
         let docked = self.dock_side.get().is_some();
         let watch_leave = config.auto_hide && !config.edge_hide && self.hotkeys.available(0);
         let active = !self.settings_open.get() && !self.moving.get()
             && (docked || (self.visible.get() && watch_leave));
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), AUTOHIDE_TIMER);
-            if active {
-                let interval = if self.visible.get() { 40 } else { DOCK_POLL_MS };
-                SetTimer(Some(self.hwnd), AUTOHIDE_TIMER, interval, None);
-            }
-        }
+        self.poll_pointer(if active { 32 } else { 0 });
         self.leave_since.set(None);
+        self.reveal_since.set(None);
     }
 
     pub(super) fn grace(&self) {
@@ -46,20 +53,57 @@ impl App {
 
     pub(super) fn fit_window(&self) {
         let Some(current) = self.current_bounds() else { return };
-        let mut target = self.mode.get().target(&self.config.borrow(), current);
-        if let Some(side) = self.dock_side.get() {
-            target = side.anchor(target, work_area(target));
-            self.dock_anchor.set(Some(target));
-        }
-        self.set_bounds(target);
-        self.remember();
+        let target = self.mode.get().target(&self.config.borrow(), current);
+        self.place_window(target);
     }
 
-    pub(super) fn set_bounds(&self, rect: RECT) {
+    fn place_window(&self, mut target: RECT) {
+        let dock = self.dock_side.get().filter(|_| !self.moving.get());
+        if let Some(side) = dock {
+            target = side.anchor(target, work_area(target));
+        }
+        self.set_bounds(target);
+        if dock.is_some() {
+            self.dock_anchor.set(self.current_bounds().or(Some(target)));
+            self.reveal_since.set(None);
+        }
+        if !self.moving.get() { self.remember(); }
+    }
+
+    pub(super) fn dpi_changed(&self, suggested: RECT) {
+        let target = if self.moving.get() { suggested } else { self.mode.get().constrain(suggested) };
+        self.place_window(target);
+    }
+
+    pub(super) fn display_changed(&self) {
+        if self.moving.get() || self.applying_bounds.get() { return; }
+        self.fit_window();
+        self.layout();
+        self.arm_pointer_timer();
+    }
+
+    pub(super) fn reset_position(&self) {
+        let Some(current) = self.current_bounds() else { return };
+        self.undock();
+        let target = self.mode.get().centered(current);
+        self.place_window(target);
+        self.grace();
+        self.arm_pointer_timer();
+        if self.settings_open.get() {
+            let notice = if self.current_bounds() == Some(target) { "窗口已移到主屏幕中央" }
+                else { "窗口位置恢复失败，请重试" };
+            self.settings.notice(notice);
+            self.redraw();
+        }
+    }
+
+    fn set_bounds(&self, rect: RECT) {
+        if self.current_bounds() == Some(rect) || self.applying_bounds.replace(true) { return; }
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, rect.left, rect.top,
                 rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        self.applying_bounds.set(false);
     }
 
     pub(super) fn can_restore(&self) -> bool {
@@ -70,10 +114,18 @@ impl App {
         self.dock_side.set(None);
         self.dock_anchor.set(None);
         self.reveal_armed.set(false);
+        self.reveal_since.set(None);
     }
 
     pub(super) fn restore(&self) {
         self.undock();
+        if let Some(bounds) = self.current_bounds() {
+            let area = work_area(bounds);
+            if bounds.right <= area.left || bounds.left >= area.right || bounds.top < area.top
+                || bounds.top + self.toolbar.height() > area.bottom {
+                self.place_window(self.mode.get().constrain(bounds));
+            }
+        }
         self.show();
     }
 
@@ -101,6 +153,7 @@ impl App {
         if self.visible.replace(false) {
             // Hide the native window before touching COM or waiting on the page.
             unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+            self.toolbar.hide_hint();
             if self.settings_open.take() { self.settings.reset(); }
             self.sync_visibility();
         }
@@ -112,28 +165,40 @@ impl App {
         self.moving.set(false);
         self.undock();
         self.arm_pointer_timer();
+        // A delayed live/feed notification must not resize a window mid-drag.
+        if self.mode.get() != Mode::for_page(&self.config.borrow(), self.live.get()) {
+            self.resize_mode();
+            return;
+        }
         self.remember();
         if !self.visible.get() || !self.config.borrow().edge_hide || self.mode.get() == Mode::Mini
             || self.settings_open.get() || !self.can_restore() { return; }
         let Some(bounds) = self.current_bounds() else { return };
         let area = work_area(bounds);
+        if Side::crossing(bounds, area) { return; }
         let Some(side) = Side::near(bounds, area, self.toolbar.scale(SNAP_DISTANCE)) else { return };
-        let anchor = side.anchor(bounds, area);
         self.dock_side.set(Some(side));
-        self.dock_anchor.set(Some(anchor));
-        self.set_bounds(anchor);
+        self.place_window(bounds);
         self.conceal();
     }
 
     pub(super) fn pointer_tick(&self) {
+        if self.pointer_interval.get() == 0 { return; }
         if self.recovery.menu_open.get() || self.settings_open.get() || self.moving.get()
             || self.toolbar.capture_active() || [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
                 .iter().any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0) {
             self.leave_since.set(None);
+            self.reveal_since.set(None);
+            self.poll_pointer(60);
             return;
         }
         let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&mut cursor) }.is_err() { return; }
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+            self.reveal_since.set(None);
+            self.leave_since.set(None);
+            self.poll_pointer(120);
+            return;
+        }
         self.pointer_at(cursor, Instant::now());
     }
 
@@ -141,30 +206,61 @@ impl App {
         let docked = self.dock_side.get().zip(self.dock_anchor.get());
         if !self.visible.get() {
             let Some((side, anchor)) = docked else { return };
-            let zone = side.zone(anchor, work_area(anchor), self.toolbar.scale(REVEAL_BAND), self.toolbar.scale(REVEAL_PADDING));
-            if !contains(zone, cursor, 0) { self.reveal_armed.set(true); }
-            else if self.reveal_armed.get() { self.show(); }
+            self.watch_edge(side, anchor, cursor, now);
             return;
         }
         let delay = if docked.is_some() {
             DOCK_LEAVE_MS
         } else {
             let config = self.config.borrow();
-            if config.edge_hide || !config.auto_hide || !self.hotkeys.available(0) || now < self.grace_until.get() { return; }
+            if config.edge_hide || !config.auto_hide || !self.hotkeys.available(0) { return; }
+            if now < self.grace_until.get() {
+                self.poll_pointer(100);
+                return;
+            }
             u64::from(config.delay_ms)
         };
         let Some(bounds) = self.current_bounds() else { return };
         if contains(bounds, cursor, self.toolbar.scale(OUTSIDE_MARGIN)) {
             self.leave_since.set(None);
+            let inside = contains(bounds, cursor, -self.toolbar.scale(48));
+            self.poll_pointer(if inside { (delay / 2).clamp(30, 80) as u32 } else { 20 });
             return;
         }
-        if let Some(started) = self.leave_since.get() {
-            if now.saturating_duration_since(started) >= Duration::from_millis(delay) && self.can_restore() {
-                self.conceal();
-            }
+        let started = self.leave_since.get().unwrap_or(now);
+        self.leave_since.set(Some(started));
+        let elapsed = now.saturating_duration_since(started).as_millis() as u64;
+        if elapsed >= delay {
+            if self.can_restore() { self.conceal(); } else { self.poll_pointer(100); }
         } else {
-            self.leave_since.set(Some(now));
+            self.poll_pointer((delay - elapsed).clamp(10, 40) as u32);
         }
+    }
+
+    fn watch_edge(&self, side: Side, anchor: RECT, cursor: POINT, now: Instant) {
+        // Far from the edge, skip monitor queries and wake the UI thread less often.
+        let edge = if side == Side::Left { anchor.left } else { anchor.right };
+        if (cursor.x - edge).abs() > self.toolbar.scale(96) {
+            self.reveal_since.set(None);
+            self.reveal_armed.set(true);
+            self.poll_pointer(100);
+            return;
+        }
+        let area = work_area(anchor);
+        let zone = side.zone(anchor, area, self.toolbar.scale(REVEAL_BAND), self.toolbar.scale(REVEAL_PADDING));
+        if !contains(zone, cursor, 0) {
+            self.reveal_since.set(None);
+            self.reveal_armed.set(true);
+            self.poll_pointer(32);
+        } else if self.reveal_armed.get() {
+            // Crossing between monitors should not bring a hidden window to the foreground.
+            let dwell = if side.shared_edge(area, cursor.y) { 140 } else { 40 };
+            let started = self.reveal_since.get().unwrap_or(now);
+            self.reveal_since.set(Some(started));
+            if now.duration_since(started) >= Duration::from_millis(dwell) {
+                self.show();
+            } else { self.poll_pointer(20); }
+        } else { self.poll_pointer(60); }
     }
 
     pub(super) fn deactivate(&self) {

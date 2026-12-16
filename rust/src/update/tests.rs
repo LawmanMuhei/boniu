@@ -89,13 +89,67 @@ fn transfer_rejects_oversize_truncation_and_disconnect() {
     ] {
         let mut data = &b"abcde"[..];
         let mut out = Vec::new();
-        let result = http::copy_limited(&mut out, limit, declared, |buffer| {
+        let result = http::copy_limited(&mut out, limit, declared, None, |buffer| {
             data.read(buffer).map_err(|_| "read")
         });
         assert_eq!(result.is_ok(), success);
         assert!(out.len() <= limit);
     }
-    assert!(http::copy_limited(&mut Vec::new(), 128, None, |_| Err("interrupted")).is_err());
+    assert!(http::copy_limited(&mut Vec::new(), 128, None, None, |_| Err("interrupted")).is_err());
+}
+
+#[test]
+fn download_reports_completion_only_after_validated_eof() {
+    for declared in [4, 5, 6] {
+        let reports = std::cell::RefCell::new(Vec::new());
+        let report = |_: String, percent| reports.borrow_mut().push(percent);
+        let mut input = &b"abcde"[..];
+        let result = http::copy_limited(&mut Vec::new(), 6, Some(declared), Some(&report), |buffer| {
+            assert!(!reports.borrow().contains(&Some(100)));
+            input.read(buffer).map_err(|_| "read")
+        });
+        assert_eq!(result.is_ok(), declared == 5);
+        let history = reports.into_inner();
+        assert_eq!(history.first(), Some(&Some(0)));
+        assert_eq!(history.contains(&Some(100)), declared == 5);
+        assert!(history.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+}
+
+#[test]
+fn progress_finishes_once_and_missing_asset_clears_candidate() {
+    let updates = Updates::default();
+    updates.candidate.replace(Some(Candidate {
+        version: Version(99, 1, 0),
+        asset_url: String::new(),
+        hash_url: String::new(),
+    }));
+    let (send, receive) = mpsc::channel();
+    updates.task.replace(Some(receive));
+    for percent in [5, 85] {
+        let progress = Outcome::Progress(format!("{percent}%"), Some(percent));
+        send.send(Ok(progress)).unwrap();
+    }
+    assert!(!updates.finish());
+    assert_eq!(updates.progress(), Some(85));
+    assert_eq!(updates.status(), "85%");
+    assert!(!updates.finish());
+    assert!(updates.busy());
+    send.send(Err(http::MISSING)).unwrap();
+    assert!(!updates.finish());
+    assert_eq!(updates.status(), http::MISSING);
+    assert_eq!(updates.progress(), None);
+    assert!(!updates.available());
+    assert!(!updates.busy());
+
+    let (send, receive) = mpsc::channel();
+    updates.task.replace(Some(receive));
+    send.send(Ok(Outcome::Progress("100%".into(), Some(100))))
+        .unwrap();
+    send.send(Ok(Outcome::Ready)).unwrap();
+    assert!(updates.finish());
+    assert!(!updates.finish());
+    assert!(!updates.busy());
 }
 
 #[test]
@@ -104,25 +158,44 @@ fn unconfirmed_start_restores_executable_and_settings() {
     fs::create_dir_all(&root).unwrap();
     let target = root.join("app.exe");
     let settings = root.join("settings.json");
+    let last_good = root.join(crate::config::LAST_GOOD);
     let staged = root.join("app.part");
     fs::write(&target, b"old").unwrap();
-    fs::write(&settings, b"settings").unwrap();
-    for attempt in 0..5 {
+    // Exercise each combination of existing files, then rotate backups and commit a healthy upgrade.
+    for attempt in 0..7 {
         let token = format!("{attempt:032x}");
+        let had_settings = attempt >= 2;
+        let had_good = attempt == 1 || attempt >= 3;
+        if had_settings {
+            fs::write(&settings, b"settings").unwrap();
+        }
+        if had_good {
+            fs::write(&last_good, b"backup").unwrap();
+        }
         fs::write(&staged, b"new").unwrap();
-        let healthy = attempt == 4;
+        let healthy = attempt == 6;
         let result = install::replace_and_check(&root, &target, &staged, &token, || {
             assert_eq!(fs::read(&target).unwrap(), b"new");
             fs::write(&settings, b"migrated").unwrap();
+            fs::write(&last_good, b"new backup").unwrap();
             healthy
         });
         assert_eq!(result.is_ok(), healthy);
         if healthy {
             assert_eq!(fs::read(&target).unwrap(), b"new");
             assert_eq!(fs::read(&settings).unwrap(), b"migrated");
+            assert_eq!(fs::read(&last_good).unwrap(), b"new backup");
         } else {
             assert_eq!(fs::read(&target).unwrap(), b"old");
-            assert_eq!(fs::read(&settings).unwrap(), b"settings");
+            assert_eq!(settings.exists(), had_settings);
+            assert_eq!(last_good.exists(), had_good);
+            if had_settings {
+                assert_eq!(fs::read(&settings).unwrap(), b"settings");
+            }
+            if had_good {
+                assert_eq!(fs::read(&last_good).unwrap(), b"backup");
+                fs::remove_file(&last_good).unwrap();
+            }
         }
         assert!(!staged.exists());
         assert!(!root.join(format!(".boniu-{token}.bak")).exists());
@@ -135,5 +208,6 @@ fn unconfirmed_start_restores_executable_and_settings() {
     fs::remove_dir(backups).unwrap();
     fs::remove_file(target).unwrap();
     fs::remove_file(settings).unwrap();
+    fs::remove_file(last_good).unwrap();
     fs::remove_dir(root).unwrap();
 }

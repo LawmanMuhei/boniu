@@ -1,11 +1,14 @@
 use super::{canvas::Canvas, App, MOUSE_LEAVE};
+use crate::config::{DELAY_STEP_MS, MAX_DELAY_MS, MIN_DELAY_MS};
 use std::cell::{Cell, RefCell};
 use windows::Win32::{
     Foundation::{POINT, RECT},
     Graphics::{
         Direct2D::Common::D2D_RECT_F,
         DirectWrite::IDWriteTextFormat,
-        Gdi::{PtInRect, DRAW_TEXT_FORMAT, DT_CENTER, DT_LEFT, DT_RIGHT, DT_WORDBREAK},
+        Gdi::{
+            InvalidateRect, PtInRect, DRAW_TEXT_FORMAT, DT_CENTER, DT_LEFT, DT_RIGHT, DT_WORDBREAK,
+        },
     },
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -24,6 +27,7 @@ pub enum Command {
     HideRightBar,
     Clean,
     Mini,
+    ResetPosition,
     Reapply,
     OpenFolder,
     Reset,
@@ -35,6 +39,8 @@ pub enum Command {
 enum Target {
     Tab(usize),
     Shortcut(usize),
+    DelayDown,
+    DelayUp,
     Action(Command),
     Confirm,
     Cancel,
@@ -53,6 +59,11 @@ const TEXT: u32 = 0xf6f5f5;
 const MUTED: u32 = 0xb3acab;
 const ACCENT: u32 = 0xc3e974;
 const DANGER: u32 = 0x8c8bff;
+const DISABLED: u32 = 0x837e7e;
+const ROW: i32 = 55;
+const WINDOW_OPTIONS: i32 = 140;
+const RESET_POSITION: i32 = WINDOW_OPTIONS + 5 * ROW + 4;
+const UPDATE_BUTTON: i32 = 80;
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT {
@@ -84,6 +95,21 @@ struct View {
     height: i32,
     bottom: i32,
     max_scroll: i32,
+}
+
+impl View {
+    fn invalidate(&self, app: &App, bounds: RECT) {
+        let px = |value: i32| (value * self.dpi + 48) / 96;
+        let dirty = rect(
+            px(bounds.left - 2),
+            self.top + px(bounds.top - 2),
+            px(bounds.right + 2),
+            self.top + px(bounds.bottom + 2),
+        );
+        unsafe {
+            let _ = InvalidateRect(Some(app.hwnd), Some(&dirty), false);
+        }
+    }
 }
 
 impl Settings {
@@ -126,7 +152,7 @@ impl Settings {
             } else {
                 46
             };
-        let content_height = [372, 324, 276, 306][self.tab.get()];
+        let content_height = [RESET_POSITION + 50, 324, 276, 322][self.tab.get()];
         let max_scroll = (HEADER + content_height - bottom).max(0);
         Some(View {
             top,
@@ -157,6 +183,29 @@ impl Settings {
         })
     }
 
+    fn invalidate_control(&self, app: &App, target: Option<Target>) {
+        let Some(target) = target else { return };
+        let Some(view) = self.view(app) else { return };
+        let controls = self.controls.borrow();
+        let Some((_, bounds)) = controls.iter().find(|(item, _)| *item == target) else {
+            return;
+        };
+        view.invalidate(app, *bounds);
+    }
+
+    pub fn update_changed(&self, app: &App) {
+        if !app.settings_open.get() || self.tab.get() != 3 || self.confirm.get().is_some() {
+            return;
+        }
+        let Some(view) = self.view(app) else { return };
+        let y = HEADER + 2 - self.scroll.get();
+        let top = (y + 25).max(HEADER);
+        let bottom = (y + UPDATE_BUTTON + 42).min(view.bottom);
+        if top < bottom {
+            view.invalidate(app, rect(12, top, view.width - 12, bottom));
+        }
+    }
+
     fn activate(&self, app: &App, target: Target) -> Option<Command> {
         let capture = self.capture.take();
         self.notice("");
@@ -165,12 +214,33 @@ impl Settings {
             Target::Tab(index) => {
                 self.tab.set(index);
                 self.scroll.set(0);
+                self.hover.set(None);
                 self.controls.borrow_mut().clear();
             }
             Target::Shortcut(index) => {
                 if capture != Some(index) {
                     self.capture.set(Some(index));
                 }
+            }
+            Target::DelayDown | Target::DelayUp => {
+                let config = app.config.borrow();
+                if !config.auto_hide || config.edge_hide || !app.hotkeys.available(0) {
+                    return None;
+                }
+                let delay = config.delay_ms;
+                let next = if target == Target::DelayDown {
+                    delay.saturating_sub(DELAY_STEP_MS).max(MIN_DELAY_MS)
+                } else {
+                    (delay + DELAY_STEP_MS).min(MAX_DELAY_MS)
+                };
+                if self.focus.get() == Some(target) {
+                    if next == MIN_DELAY_MS {
+                        self.focus.set(Some(Target::DelayUp));
+                    } else if next == MAX_DELAY_MS {
+                        self.focus.set(Some(Target::DelayDown));
+                    }
+                }
+                command = Some(Command::Delay(next));
             }
             Target::Action(action @ (Command::Reset | Command::ClearData)) => {
                 self.confirm.set(Some(action));
@@ -195,7 +265,8 @@ impl Settings {
         match msg {
             WM_MOUSEMOVE => {
                 let hit = self.hit(app, pos);
-                if self.hover.replace(hit) == hit {
+                let previous = self.hover.replace(hit);
+                if previous == hit {
                     return None;
                 }
                 if hit.is_some() {
@@ -209,6 +280,9 @@ impl Settings {
                         let _ = TrackMouseEvent(&mut track);
                     }
                 }
+                self.invalidate_control(app, previous);
+                self.invalidate_control(app, hit);
+                return None;
             }
             WM_LBUTTONDOWN => {
                 let hit = self.hit(app, pos)?;
@@ -231,7 +305,8 @@ impl Settings {
                 self.pressed.take()?;
             }
             MOUSE_LEAVE => {
-                self.hover.take()?;
+                self.invalidate_control(app, self.hover.take());
+                return None;
             }
             _ => return None,
         }
@@ -283,6 +358,17 @@ impl Settings {
                 return self.activate(app, target);
             }
             return None;
+        }
+        if matches!(self.focus.get(), Some(Target::DelayDown | Target::DelayUp))
+            && matches!(key, VK_LEFT | VK_RIGHT)
+        {
+            let target = if key == VK_LEFT {
+                Target::DelayDown
+            } else {
+                Target::DelayUp
+            };
+            self.focus.set(Some(target));
+            return self.activate(app, target);
         }
         let view = self.view(app)?;
         if matches!(key, VK_PRIOR | VK_NEXT | VK_HOME | VK_END) {
@@ -336,18 +422,20 @@ impl Settings {
 struct Panel<'a> {
     settings: &'a Settings,
     canvas: &'a Canvas,
+    dirty: RECT,
     width: i32,
     scale: f32,
     top: f32,
 }
 
 impl Settings {
-    pub fn paint(&self, app: &App, canvas: &Canvas) {
+    pub fn paint(&self, app: &App, canvas: &Canvas, dirty: RECT) {
         let Some(view) = self.view(app) else { return };
         canvas.scale(view.dpi);
         let panel = Panel {
             settings: self,
             canvas,
+            dirty,
             width: view.width,
             scale: view.dpi as f32 / 96.0,
             top: view.top as f32,
@@ -386,8 +474,17 @@ impl Panel<'_> {
         color: u32,
         align: DRAW_TEXT_FORMAT,
     ) {
+        let bounds = self.bounds(bounds);
+        if text.is_empty()
+            || bounds.bottom * self.scale <= self.dirty.top as f32
+            || bounds.top * self.scale >= self.dirty.bottom as f32
+            || bounds.right * self.scale <= self.dirty.left as f32
+            || bounds.left * self.scale >= self.dirty.right as f32
+        {
+            return;
+        }
         self.canvas.text(
-            self.bounds(bounds),
+            bounds,
             &text.encode_utf16().collect::<Vec<_>>(),
             font,
             color,
@@ -399,6 +496,11 @@ impl Panel<'_> {
         if enabled {
             self.settings.controls.borrow_mut().push((target, bounds));
         }
+        let radius = if bounds.bottom - bounds.top <= 34 {
+            7
+        } else {
+            10
+        };
         if enabled && self.settings.focus.get() == Some(target) {
             self.fill(
                 rect(
@@ -408,17 +510,21 @@ impl Panel<'_> {
                     bounds.bottom + 1,
                 ),
                 ACCENT,
-                9,
+                radius + 1,
             );
         }
         let color = if enabled && self.settings.pressed.get() == Some(target) {
-            ACTIVE
+            0x424b32
         } else if enabled && self.settings.hover.get() == Some(target) {
-            HOVER
+            if face == ACTIVE {
+                0x454f30
+            } else {
+                HOVER
+            }
         } else {
             face
         };
-        self.fill(bounds, color, 8);
+        self.fill(bounds, color, radius);
     }
 
     fn toggle(&self, y: i32, command: Command, title: &str, hint: &str, on: bool, enabled: bool) {
@@ -429,16 +535,16 @@ impl Panel<'_> {
             CARD,
         );
         let right = self.width - 24;
-        let title_height = if hint.is_empty() { 49 } else { 31 };
+        let title_height = if hint.is_empty() { 49 } else { 29 };
         self.text(
             rect(24, y, right - 48, y + title_height),
             title,
             &self.canvas.body,
-            if enabled { TEXT } else { MUTED },
+            if enabled { TEXT } else { DISABLED },
             DT_LEFT,
         );
         self.text(
-            rect(24, y + 24, right - 42, y + 45),
+            rect(24, y + 24, right - 44, y + 44),
             hint,
             &self.canvas.caption,
             MUTED,
@@ -462,12 +568,14 @@ impl Panel<'_> {
         } else {
             track.left + radius
         };
-        self.canvas.circle(
-            center,
-            track.top + radius,
-            radius - 3.0,
-            if on { PAGE } else { TEXT },
-        );
+        let thumb = if !enabled {
+            MUTED
+        } else if on {
+            PAGE
+        } else {
+            TEXT
+        };
+        self.canvas.circle(center, track.top + radius, radius - 3.0, thumb);
     }
 
     fn action(&self, y: i32, command: Command, title: &str, color: u32, enabled: bool) {
@@ -496,8 +604,8 @@ impl Panel<'_> {
         self.button(back, Target::Action(Command::Back), true, CARD);
         self.text(back, "返回", &self.canvas.body, ACCENT, DT_CENTER);
         for (i, title) in TABS.iter().enumerate() {
-            let x = |index: usize| 12 + (width - 22) * index as i32 / 4;
-            let bounds = rect(x(i), 49, x(i + 1) - 2, 81);
+            let x = |index: usize| 12 + (width - 20) * index as i32 / TABS.len() as i32;
+            let bounds = rect(x(i), 49, x(i + 1) - 4, 81);
             self.button(
                 bounds,
                 Target::Tab(i),
@@ -567,42 +675,18 @@ impl Panel<'_> {
             config.auto_hide && enabled,
             enabled,
         );
-        let delay = enabled && config.auto_hide;
-        self.text(
-            rect(18, y + 52, self.width - 150, y + 92),
-            "隐藏延迟",
-            &self.canvas.caption,
-            MUTED,
-            DT_LEFT,
-        );
-        for (i, ms) in [100, 300, 500].into_iter().enumerate() {
-            let x = self.width - 156 + i as i32 * 48;
-            let bounds = rect(x, y + 57, x + 44, y + 87);
-            let selected = config.delay_ms == ms && delay;
-            self.button(
-                bounds,
-                Target::Action(Command::Delay(ms)),
-                delay,
-                if selected { ACTIVE } else { CARD },
-            );
-            self.text(
-                bounds,
-                ["0.1 秒", "0.3 秒", "0.5 秒"][i],
-                &self.canvas.caption,
-                if selected { ACCENT } else { MUTED },
-                DT_CENTER,
-            );
-        }
+        self.delay(y + ROW, config.delay_ms, enabled && config.auto_hide);
+        let options = y + WINDOW_OPTIONS;
         self.toggle(
-            y + 95,
+            options,
             Command::EdgeHide,
             "贴边自动隐藏",
-            "拖到左侧或右侧，碰边唤回",
+            "拖到左右边缘，停留唤回",
             config.edge_hide,
             true,
         );
         self.toggle(
-            y + 150,
+            options + ROW,
             Command::HideInactive,
             "失去焦点时隐藏",
             "",
@@ -610,7 +694,7 @@ impl Panel<'_> {
             true,
         );
         self.toggle(
-            y + 205,
+            options + 2 * ROW,
             Command::Tray,
             "托盘恢复入口",
             if available {
@@ -622,7 +706,7 @@ impl Panel<'_> {
             available,
         );
         self.toggle(
-            y + 260,
+            options + 3 * ROW,
             Command::Mini,
             "迷你小窗",
             "再次切换可恢复原窗口",
@@ -630,7 +714,7 @@ impl Panel<'_> {
             true,
         );
         self.toggle(
-            y + 315,
+            options + 4 * ROW,
             Command::AutoLandscape,
             "直播自动横屏",
             if app.live.get() {
@@ -641,6 +725,72 @@ impl Panel<'_> {
             config.auto_landscape,
             true,
         );
+        self.action(
+            y + RESET_POSITION,
+            Command::ResetPosition,
+            "恢复窗口位置",
+            ACCENT,
+            true,
+        );
+    }
+
+    fn delay(&self, y: i32, delay_ms: u32, enabled: bool) {
+        let right = self.width - 20;
+        self.fill(rect(12, y, self.width - 12, y + 79), CARD, 10);
+        self.text(
+            rect(24, y + 4, right - 136, y + 36),
+            "隐藏延迟",
+            &self.canvas.body,
+            if enabled { TEXT } else { DISABLED },
+            DT_LEFT,
+        );
+        self.text(
+            rect(right - 100, y + 4, right - 32, y + 36),
+            &format!("{delay_ms} 毫秒"),
+            &self.canvas.caption,
+            if enabled { ACCENT } else { MUTED },
+            DT_CENTER,
+        );
+        for (target, x, symbol, allowed) in [
+            (Target::DelayDown, right - 132, "−", delay_ms > MIN_DELAY_MS),
+            (Target::DelayUp, right - 32, "+", delay_ms < MAX_DELAY_MS),
+        ] {
+            let bounds = rect(x, y + 5, x + 32, y + 35);
+            let active = enabled && allowed;
+            self.button(bounds, target, active, PAGE);
+            self.text(
+                bounds,
+                symbol,
+                &self.canvas.body,
+                if active { TEXT } else { DISABLED },
+                DT_CENTER,
+            );
+        }
+        for (index, ms) in [100, 300, 500].into_iter().enumerate() {
+            let x = |i: usize| 20 + (self.width - 34) * i as i32 / 3;
+            let bounds = rect(x(index), y + 41, x(index + 1) - 6, y + 71);
+            let selected = delay_ms == ms && enabled;
+            self.button(
+                bounds,
+                Target::Action(Command::Delay(ms)),
+                enabled,
+                if selected { ACTIVE } else { PAGE },
+            );
+            let color = if !enabled {
+                DISABLED
+            } else if selected {
+                ACCENT
+            } else {
+                MUTED
+            };
+            self.text(
+                bounds,
+                ["0.1 秒", "0.3 秒", "0.5 秒"][index],
+                &self.canvas.caption,
+                color,
+                DT_CENTER,
+            );
+        }
     }
 
     fn shortcuts(&self, app: &App, y: i32) {
@@ -778,30 +928,42 @@ impl Panel<'_> {
             DT_LEFT,
         );
         self.text(
-            rect(16, y + 23, self.width - 12, y + 59),
+            rect(16, y + 25, self.width - 16, y + 64),
             &app.updates.status(),
             &self.canvas.caption,
             MUTED,
             DT_LEFT | DT_WORDBREAK,
         );
+        if let Some(percent) = app.updates.progress() {
+            let track = rect(16, y + 68, self.width - 16, y + 72);
+            self.fill(track, HOVER, 2);
+            if percent > 0 {
+                let width = ((track.right - track.left) * i32::from(percent) + 50) / 100;
+                self.fill(
+                    RECT { right: track.left + width, ..track },
+                    ACCENT,
+                    2,
+                );
+            }
+        }
         self.action(
-            y + 60,
+            y + UPDATE_BUTTON,
             Command::Update,
             &app.updates.button(),
             ACCENT,
             !app.updates.busy(),
         );
         self.text(
-            rect(16, y + 112, self.width - 12, y + 142),
+            rect(16, y + 132, self.width - 12, y + 162),
             "本地数据",
             &self.canvas.caption,
             MUTED,
             DT_LEFT,
         );
-        self.action(y + 146, Command::OpenFolder, "打开本地数据目录", TEXT, true);
-        self.action(y + 197, Command::Reset, "恢复程序默认设置", TEXT, true);
+        self.action(y + 166, Command::OpenFolder, "打开本地数据目录", TEXT, true);
+        self.action(y + 217, Command::Reset, "恢复程序默认设置", TEXT, true);
         self.action(
-            y + 248,
+            y + 268,
             Command::ClearData,
             "清除登录和网页缓存",
             DANGER,
@@ -836,11 +998,11 @@ impl Panel<'_> {
             DT_CENTER,
         );
         self.text(
-            rect(left, top + 53, right, top + 86),
+            rect(left + 12, top + 50, right - 12, top + 94),
             detail,
             &self.canvas.caption,
             MUTED,
-            DT_CENTER,
+            DT_CENTER | DT_WORDBREAK,
         );
         let cancel = rect(left + 12, top + 106, width / 2 - 5, top + 148);
         let confirm = rect(width / 2 + 5, top + 106, right - 12, top + 148);

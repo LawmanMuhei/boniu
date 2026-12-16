@@ -6,8 +6,8 @@ use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DOMContentLoadedEventHandler, DownloadStartingEventHandler, Microsoft::Web::WebView2::Win32::*,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, SourceChangedEventHandler,
-    TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
 };
 use windows::{
     core::{w, Error, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR},
@@ -16,6 +16,9 @@ use windows::{
         System::Com::{CreateUri, Uri_CREATE_CANONICALIZE},
     },
 };
+
+mod session;
+pub use session::{Session, NETWORK_CHANGED, RETRY_PAGE};
 
 fn douyin_url(url: &str) -> bool {
     unsafe {
@@ -49,31 +52,34 @@ fn profile() -> Result<PathBuf> {
     Ok(PathBuf::from(root).join("BoniuNative/UserData"))
 }
 
-// All callbacks run on the window's STA. Look the app up again after each async
-// boundary so a closed window never retains a controller through an event handler.
-fn complete(operation: impl FnOnce(&App) -> Result<()>) -> Result<()> {
-    if let Some(app) = current() {
+// A callback from a discarded controller may arrive after a replacement is ready.
+fn active(generation: usize) -> Option<std::rc::Rc<App>> {
+    current().filter(|app| app.browser.active(generation))
+}
+
+fn complete(generation: usize, operation: impl FnOnce(&App) -> Result<()>) -> Result<()> {
+    if let Some(app) = active(generation) {
         if let Err(error) = operation(&app) {
-            app.fail(error);
+            app.browser.problem(&app, error);
         }
     }
     Ok(())
 }
 
-pub fn start() -> Result<()> {
+fn create(generation: usize) -> Result<()> {
     let options: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
     let created =
-        CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|status, environment| {
-            complete(|app| unsafe {
+        CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |status, environment| {
+            complete(generation, |app| unsafe {
                 status?;
                 let environment = environment.ok_or_else(|| Error::from(E_POINTER))?;
                 let ready = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-                    |status, controller| {
-                        complete(|app| {
+                    move |status, controller| {
+                        complete(generation, |app| {
                             status?;
                             let controller = controller.ok_or_else(|| Error::from(E_POINTER))?;
-                            let browser = Browser::new(controller)?;
-                            app.browser.set(browser).map_err(|_| Error::from(E_FAIL))?;
+                            let browser = Browser::new(controller, generation)?;
+                            app.browser.install(browser);
                             app.layout();
                             app.sync_visibility();
                             Ok(())
@@ -97,10 +103,13 @@ pub fn start() -> Result<()> {
 pub struct Browser {
     controller: ICoreWebView2Controller,
     core: ICoreWebView2_8,
+    generation: usize,
+    navigation: Cell<u64>,
     revision: Cell<u64>,
     bounds: Cell<RECT>,
     pending: Cell<bool>,
     suspended: Cell<bool>,
+    low_memory: Cell<bool>,
 }
 
 impl Drop for Browser {
@@ -112,15 +121,18 @@ impl Drop for Browser {
 }
 
 impl Browser {
-    fn new(controller: ICoreWebView2Controller) -> Result<Self> {
+    fn new(controller: ICoreWebView2Controller, generation: usize) -> Result<Self> {
         let core: ICoreWebView2_8 = unsafe { controller.CoreWebView2()?.cast()? };
         let browser = Self {
             controller,
             core,
+            generation,
+            navigation: Cell::new(0),
             revision: Cell::new(0),
             bounds: Cell::default(),
             pending: Cell::new(false),
             suspended: Cell::new(false),
+            low_memory: Cell::new(false),
         };
         browser.configure()?;
         Ok(browser)
@@ -128,6 +140,7 @@ impl Browser {
 
     fn configure(&self) -> Result<()> {
         let core = &self.core;
+        let generation = self.generation;
         let mut token = 0;
         unsafe {
             let settings: ICoreWebView2Settings3 = core.Settings()?.cast()?;
@@ -135,6 +148,17 @@ impl Browser {
             settings.SetIsZoomControlEnabled(false)?;
             settings.SetAreDevToolsEnabled(false)?;
             settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
+            core.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    if let (Some(app), Some(args)) = (active(generation), args) {
+                        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                        args.ProcessFailedKind(&mut kind)?;
+                        app.browser.process_failed(&app, kind);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
             core.add_PermissionRequested(
                 &PermissionRequestedEventHandler::create(Box::new(|_, args| {
                     if let Some(args) = args {
@@ -156,19 +180,33 @@ impl Browser {
                 &mut token,
             )?;
             core.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(|_, args| {
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
                         let mut uri = PWSTR::null();
-                        let valid = args.Uri(&mut uri).is_ok() && allowed(&take_pwstr(uri));
-                        args.SetCancel(!valid)?;
+                        let url = args.Uri(&mut uri).is_ok().then(|| take_pwstr(uri));
+                        let Some(url) = url.filter(|url| allowed(url)) else {
+                            return args.SetCancel(true);
+                        };
+                        let Some(app) = active(generation) else { return args.SetCancel(true) };
+                        let Some(browser) = app.browser.get() else { return args.SetCancel(true) };
+                        let mut id = 0;
+                        let mut initiated = BOOL::default();
+                        let mut redirected = BOOL::default();
+                        args.NavigationId(&mut id)?;
+                        args.IsUserInitiated(&mut initiated)?;
+                        args.IsRedirected(&mut redirected)?;
+                        if !app.browser.navigating(&app, url, initiated.as_bool(), redirected.as_bool()) {
+                            return args.SetCancel(true);
+                        }
+                        browser.navigation.set(id);
                     }
                     Ok(())
                 })),
                 &mut token,
             )?;
             core.add_SourceChanged(
-                &SourceChangedEventHandler::create(Box::new(|_, args| {
-                    let (Some(app), Some(args)) = (current(), args) else {
+                &SourceChangedEventHandler::create(Box::new(move |sender, args| {
+                    let (Some(app), Some(args)) = (active(generation), args) else {
                         return Ok(());
                     };
                     let Some(browser) = app.browser.get() else {
@@ -180,6 +218,12 @@ impl Browser {
                         // Invalidate queued reports only when the old document is replaced.
                         // A canceled navigation or hash change keeps its original script.
                         browser.revision.set(browser.revision.get() + 1);
+                    }
+                    if let Some(sender) = sender {
+                        let mut value = PWSTR::null();
+                        if sender.Source(&mut value).is_ok() {
+                            app.browser.remember_url(take_pwstr(value));
+                        }
                     }
                     Ok(())
                 })),
@@ -201,9 +245,12 @@ impl Browser {
                 &mut token,
             )?;
             core.add_DOMContentLoaded(
-                &DOMContentLoadedEventHandler::create(Box::new(|_, _| {
-                    complete(|app| {
-                        if let Some(browser) = app.browser.get() {
+                &DOMContentLoadedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut id = 0;
+                    args.NavigationId(&mut id)?;
+                    complete(generation, |app| {
+                        if let Some(browser) = app.browser.get().filter(|view| view.navigation.get() == id) {
                             app.fallback_active.set(false);
                             browser.send_state(app)?;
                         }
@@ -213,17 +260,19 @@ impl Browser {
                 &mut token,
             )?;
             core.add_NavigationCompleted(
-                &NavigationCompletedEventHandler::create(Box::new(|_, args| {
-                    if let (Some(app), Some(args)) = (current(), args) {
+                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                    if let (Some(app), Some(args)) = (active(generation), args) {
+                        let mut id = 0;
+                        args.NavigationId(&mut id)?;
+                        if app.browser.get().is_none_or(|view| view.navigation.get() != id) {
+                            return Ok(());
+                        }
                         let mut success = BOOL::default();
                         let mut status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
                         args.IsSuccess(&mut success)?;
                         args.WebErrorStatus(&mut status)?;
                         if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                            app.navigation_finished(success.as_bool());
-                            if !success.as_bool() {
-                                app.live_changed(false);
-                            }
+                            app.browser.navigation_finished(&app, success.as_bool(), status);
                             #[cfg(feature = "benchmark")]
                             if crate::benchmark::douyin_smoke() {
                                 crate::benchmark::record(&format!(
@@ -239,8 +288,8 @@ impl Browser {
                 &mut token,
             )?;
             core.add_WebMessageReceived(
-                &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
-                    let (Some(app), Some(args)) = (current(), args) else {
+                &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                    let (Some(app), Some(args)) = (active(generation), args) else {
                         return Ok(());
                     };
                     let mut text = PWSTR::null();
@@ -269,6 +318,7 @@ impl Browser {
                     }
                     match event {
                         "boniu:fallback" if app.clean_active() => app.fallback(),
+                        "boniu:blank" => app.browser.blank(&app),
                         "boniu:live" => app.live_changed(true),
                         "boniu:feed" => app.live_changed(false),
                         _ => {}
@@ -278,12 +328,12 @@ impl Browser {
                 &mut token,
             )?;
             let installed = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-                |status, _| {
-                    complete(|app| {
+                move |status, _| {
+                    complete(generation, |app| {
                         status?;
                         let browser = app.browser.get().ok_or_else(|| Error::from(E_POINTER))?;
-                        browser.navigate()?;
-                        app.browser_ready();
+                        app.browser.open(&browser)?;
+                        app.browser.ready(app);
                         Ok(())
                     })
                 },
@@ -340,10 +390,12 @@ impl Browser {
     }
 
     pub fn clear_data(&self) -> Result<()> {
-        let cleared = ClearBrowsingDataCompletedHandler::create(Box::new(|status| {
-            if let Some(app) = current() {
+        let generation = self.generation;
+        let cleared = ClearBrowsingDataCompletedHandler::create(Box::new(move |status| {
+            if let Some(app) = active(generation) {
                 let result = status.and_then(|_| {
                     let browser = app.browser.get().ok_or_else(|| Error::from(E_POINTER))?;
+                    app.browser.clear_location(&app);
                     browser.resume()?;
                     browser.navigate()?;
                     app.sync_visibility();
@@ -406,19 +458,54 @@ impl Browser {
         Ok(())
     }
 
+    pub fn low_memory(&self, low: bool) {
+        // TrySuspend/Resume manage the memory target themselves. Only set it
+        // explicitly as a fallback when the runtime declined suspension.
+        if !self.suspended.get() && self.low_memory.get() != low {
+            let Ok(view) = self.core.cast::<ICoreWebView2_19>() else { return };
+            let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW }
+                else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+            if unsafe { view.SetMemoryUsageTargetLevel(level) }.is_err() { return; }
+            self.low_memory.set(low);
+        }
+        #[cfg(feature = "benchmark")]
+        self.check_memory_target(low);
+    }
+
+    #[cfg(feature = "benchmark")]
+    fn check_memory_target(&self, low: bool) {
+        if !crate::benchmark::enabled() { return; }
+        let Ok(view) = self.core.cast::<ICoreWebView2_19>() else { return };
+        let mut actual = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL::default();
+        let expected = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW }
+            else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+        if unsafe { view.MemoryUsageTargetLevel(&mut actual) }.is_ok() && actual == expected {
+            crate::benchmark::record(if low { "memory:low" } else { "memory:normal" });
+        } else {
+            crate::benchmark::record("error:memory target mismatch");
+        }
+    }
+
     fn resume(&self) -> Result<()> {
         if self.suspended.get() {
             unsafe { self.core.Resume()? };
             self.suspended.set(false);
+            self.low_memory.set(false);
+            #[cfg(feature = "benchmark")]
+            self.check_memory_target(false);
+        } else if self.low_memory.get() {
+            self.low_memory(false);
         }
         Ok(())
     }
 
     pub fn show(&self, app: &App) -> Result<()> {
         if !app.page_visible() {
-            self.mute(true)?;
-            self.send_state(app)?;
-            return unsafe { self.controller.SetIsVisible(false) };
+            // Still hide the child window if a failed renderer cannot accept messages.
+            let muted = self.mute(true);
+            let paused = self.send_state(app);
+            let hidden = unsafe { self.controller.SetIsVisible(false) };
+            return muted.and(paused).and(hidden);
         }
         self.resume()?;
         unsafe { self.controller.SetIsVisible(true)? };
@@ -449,12 +536,13 @@ impl Browser {
     }
 
     pub fn suspend(&self, app: &App) {
-        if app.page_visible() || self.suspended.get() || self.pending.replace(true) {
+        if app.page_visible() || self.suspended.get() || self.low_memory.get() || self.pending.replace(true) {
             return;
         }
         let revision = self.revision.get();
+        let generation = self.generation;
         let callback = TrySuspendCompletedHandler::create(Box::new(move |status, succeeded| {
-            complete(|app| {
+            complete(generation, |app| {
                 let Some(browser) = app.browser.get() else {
                     return Ok(());
                 };

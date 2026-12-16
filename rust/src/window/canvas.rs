@@ -32,6 +32,7 @@ fn color(value: u32) -> D2D1_COLOR_F {
 
 pub struct Canvas {
     target: ID2D1DCRenderTarget,
+    origin: (i32, i32),
     brush: ID2D1SolidColorBrush,
     logo: ID2D1Bitmap,
     write: IDWriteFactory,
@@ -112,6 +113,7 @@ impl Canvas {
             let family = w!("Microsoft YaHei UI");
             Ok(Self {
                 target,
+                origin: (0, 0),
                 brush,
                 logo,
                 body: font(family, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
@@ -136,6 +138,7 @@ impl Canvas {
                 self.logo = load_logo(&self.target, logo_size)?;
             }
             self.target.BindDC(dc, &area)?;
+            self.origin = (area.left, area.top);
             self.target.BeginDraw();
             self.target.Clear(Some(&color(background)));
             paint(self);
@@ -144,7 +147,17 @@ impl Canvas {
     }
 
     pub fn scale(&self, dpi: i32) {
-        unsafe { self.target.SetDpi(dpi as f32, dpi as f32) }
+        // BindDC starts at the dirty rectangle. Keep drawing in client coordinates
+        // even when the toolbar and settings panel use different layout scales.
+        let dpi = dpi as f32;
+        unsafe {
+            self.target.SetDpi(dpi, dpi);
+            let mut transform = Default::default();
+            self.target.GetTransform(&mut transform);
+            transform.M31 = -(self.origin.0 as f32) * 96.0 / dpi;
+            transform.M32 = -(self.origin.1 as f32) * 96.0 / dpi;
+            self.target.SetTransform(&transform);
+        }
     }
 
     pub fn logo(&self, bounds: D2D_RECT_F) {

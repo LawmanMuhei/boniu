@@ -4,7 +4,7 @@ mod verify;
 
 pub use install::{health_pending, mark_healthy, run_helper};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::mpsc::{self, Receiver},
     thread,
 };
@@ -12,7 +12,7 @@ use windows::{
     core::HSTRING,
     Data::Json::JsonObject,
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HWND, LPARAM, WPARAM},
         System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
         UI::WindowsAndMessaging::{PostMessageW, WM_APP},
     },
@@ -28,6 +28,19 @@ const ASSET: &str = if cfg!(target_arch = "x86") {
 };
 const MAX_EXE: usize = 50 * 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
+type Progress<'a> = &'a dyn Fn(String, Option<u8>);
+
+fn write_error(error: std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(code) if code == ERROR_SHARING_VIOLATION.0 || code == ERROR_LOCK_VIOLATION.0 => {
+            "更新文件被占用，请稍后重试"
+        }
+        _ if error.kind() == ErrorKind::StorageFull => "磁盘空间不足，无法保存更新",
+        _ if error.kind() == ErrorKind::PermissionDenied => "无法写入更新，请检查目录权限",
+        _ => "无法写入更新，请检查磁盘空间和目录权限",
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Version(u16, u16, u16);
@@ -62,6 +75,7 @@ struct Candidate {
 }
 
 enum Outcome {
+    Progress(String, Option<u8>),
     Checked(Option<Candidate>),
     Ready,
 }
@@ -71,11 +85,17 @@ pub struct Updates {
     task: RefCell<Option<Receiver<Result<Outcome>>>>,
     candidate: RefCell<Option<Candidate>>,
     status: RefCell<String>,
+    percent: Cell<Option<u8>>,
+    checked: Cell<bool>,
 }
 
 impl Updates {
     pub fn status(&self) -> String {
         self.status.borrow().clone()
+    }
+
+    pub fn progress(&self) -> Option<u8> {
+        self.percent.get()
     }
 
     pub fn button(&self) -> String {
@@ -101,16 +121,20 @@ impl Updates {
         if crate::benchmark::enabled() {
             return;
         }
-        if self.busy() {
+        // A recovered WebView can report readiness more than once per process.
+        if self.busy() || (!manual && self.checked.get()) {
             return;
         }
-        if !manual && std::env::args_os().nth(1).as_deref() == Some(install::ROLLED_BACK.as_ref()) {
-            self.status.replace("上次更新未成功，已恢复旧版".into());
-            return;
+        self.checked.set(true);
+        if !manual {
+            if let Some(notice) = install::rollback_notice() {
+                self.status.replace(notice.into());
+                return;
+            }
         }
         let download = self.candidate.borrow().clone().filter(|_| manual);
         let status = if download.is_some() {
-            "正在下载并校验…"
+            "正在获取 SHA-256 校验文件…"
         } else {
             "正在检查更新…"
         };
@@ -120,15 +144,20 @@ impl Updates {
         // Keep all I/O and all WinRT objects off the window's STA. The message
         // contains no pointer; an early or stale notification cannot install a file.
         let worker = thread::Builder::new().spawn(move || {
+            let notify = |result| {
+                if send.send(result).is_ok() {
+                    unsafe {
+                        let hwnd = HWND(address as _);
+                        let _ = PostMessageW(Some(hwnd), FINISHED, WPARAM(0), LPARAM(0));
+                    }
+                }
+            };
+            let progress = |text, percent| notify(Ok(Outcome::Progress(text, percent)));
             let result = match download {
-                Some(candidate) => install::download(&candidate).map(|()| Outcome::Ready),
+                Some(candidate) => install::download(&candidate, &progress).map(|()| Outcome::Ready),
                 None => check().map(Outcome::Checked),
             };
-            if send.send(result).is_ok() {
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(address as _)), FINISHED, WPARAM(0), LPARAM(0));
-                }
-            }
+            notify(result);
         });
         if worker.is_ok() {
             self.task.replace(Some(receive));
@@ -142,15 +171,22 @@ impl Updates {
         let Some(receiver) = self.task.take() else {
             return false;
         };
+        // A single paint can cover several progress updates queued during a drag.
         let result = match receiver.try_recv() {
-            Ok(result) => result,
+            Ok(result) => receiver.try_iter().last().unwrap_or(result),
             Err(mpsc::TryRecvError::Empty) => {
                 self.task.replace(Some(receiver));
                 return false;
             }
             Err(mpsc::TryRecvError::Disconnected) => Err("更新任务中断，请重试"),
         };
+        self.percent.set(None);
         let status = match result {
+            Ok(Outcome::Progress(text, percent)) => {
+                self.percent.set(percent);
+                self.task.replace(Some(receiver));
+                text
+            }
             Ok(Outcome::Checked(candidate)) => {
                 let status = candidate.as_ref().map_or_else(
                     || "已是最新版".to_string(),
@@ -160,7 +196,12 @@ impl Updates {
                 status
             }
             Ok(Outcome::Ready) => return true,
-            Err(message) => message.into(),
+            Err(message) => {
+                if message == http::MISSING {
+                    self.candidate.take();
+                }
+                message.into()
+            }
         };
         self.status.replace(status);
         false
@@ -168,10 +209,9 @@ impl Updates {
 }
 
 fn check() -> Result<Option<Candidate>> {
-    let mut body = Vec::new();
-    if !http::get(API, 2 * 1024 * 1024, &mut body)? {
+    let Some(body) = http::get_bytes(API, 2 * 1024 * 1024)? else {
         return Ok(None);
-    }
+    };
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| "无法初始化更新检查")?;
     let result = parse_release(&body);
     unsafe { RoUninitialize() };

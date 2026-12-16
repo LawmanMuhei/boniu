@@ -1,86 +1,133 @@
-# 波妞摸鱼：Windows 抖音摸鱼小窗口
+# 波妞摸鱼 · Windows 抖音小窗
 
-波妞摸鱼是一款开源、轻量的 Windows 抖音桌面小窗工具。它基于 Rust、Win32 和 Microsoft Edge WebView2，支持窗口置顶、老板键快速隐藏、鼠标移出自动隐藏、贴边自动隐藏、清爽模式、迷你小窗、直播横屏、登录状态保存，以及 x64 / x86 Windows。
+<img align="right" src="assets/boniu-moyu-icon-128.png" width="80" height="80" alt="波妞摸鱼图标">
 
-波妞摸鱼 2.0.1 提供单个 EXE，双击即可运行。抖音网页由系统 WebView2 Runtime 渲染。
+波妞摸鱼是一款开源的 Windows 抖音桌面小窗。把短视频放在屏幕一角，开启直播自动横屏，进入直播间时窗口就会横向展开。想暂时收起小窗，还可以开启贴边隐藏。
 
-## 下载
+按 **`Ctrl + Alt + D`**（老板键）隐藏窗口并静音、暂停视频。再按一次唤回窗口，程序只会尝试续播隐藏前正在播放的那条视频。
 
-> [!IMPORTANT]
-> **本程序仅支持 Windows 10 / Windows 11。**
+## 下载与运行
 
-- [GitHub Releases 下载页面](https://github.com/LawmanMuhei/boniu/releases/latest)
-- 64 位 Windows（x64）请下载 `BoniuMoyu.exe`。
-- 32 位 Windows（x86）请下载 `BoniuMoyu-x86.exe`。
+支持 **Windows 10 和 Windows 11**。按系统位数下载一个 EXE，双击即可运行。
 
-手动下载与应用内更新共用这两个文件。v2.0.0 用户可在「设置 → 数据」中检查并安装更新。
+本页介绍 **v2.0.2** 的源码功能。下表链接随 [GitHub 最新正式版](https://github.com/LawmanMuhei/boniu/releases/latest) 更新，下载前可在发布页确认版本号。
 
-每个 EXE 都提供配套 `.sha256` 文件，可用于校验下载完整性。程序暂未配置商业代码签名证书，因此 Windows 可能显示“未知发布者”。
+| Windows 系统 | 下载程序 | 校验文件 |
+| --- | --- | --- |
+| 64 位（x64） | [BoniuMoyu.exe](https://github.com/LawmanMuhei/boniu/releases/latest/download/BoniuMoyu.exe) | [SHA-256](https://github.com/LawmanMuhei/boniu/releases/latest/download/BoniuMoyu.exe.sha256) |
+| 32 位（x86） | [BoniuMoyu-x86.exe](https://github.com/LawmanMuhei/boniu/releases/latest/download/BoniuMoyu-x86.exe) | [SHA-256](https://github.com/LawmanMuhei/boniu/releases/latest/download/BoniuMoyu-x86.exe.sha256) |
 
-**从 1.x 升级**时，请先退出旧版再手动启动 2.0，避免两版同时占用相同的快捷键。2.0 使用独立的数据目录 `%LOCALAPPDATA%\BoniuNative`，首次使用需要重新登录抖音并设置偏好。1.x 的数据保留在 `%LOCALAPPDATA%\MiniViewWebView2`。
+程序使用 Rust 和 Win32 构建，通过 Microsoft Edge WebView2 显示抖音网页。若启动时提示缺少运行时，请安装 [微软 WebView2 Evergreen Runtime](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/#download) 后重新打开程序。
 
-## 功能
+<details>
+<summary>如何校验下载的文件？</summary>
 
-- 只允许 HTTPS 抖音域名导航，登录数据保存在 `%LOCALAPPDATA%\BoniuNative\UserData`，偏好设置保存在 `%LOCALAPPDATA%\BoniuNative\settings.json`。
-- 默认 `Ctrl + Alt + D` 隐藏/显示程序。隐藏后可按同一快捷键、双击托盘图标或重新打开程序恢复窗口。
-- 鼠标离开窗口缓冲区并达到设置的延迟后，先立即隐藏，再在后台静音并暂停视频。按住或拖动鼠标期间不会触发移出隐藏。
-- 设置中可以关闭鼠标移出隐藏，或选择 0.1、0.3、0.5 秒延迟。显示快捷键不可用时，鼠标移出隐藏暂停生效。
-- 开启「贴边自动隐藏」后，将普通窗口或直播横屏窗口拖到屏幕左边缘或右边缘，松开鼠标即可收起。将鼠标移回原窗口所在的那段边缘即可唤醒，移开后再次收起。拖离边缘即可解除贴边。关闭贴边自动隐藏后，程序会还原先前的鼠标移出隐藏设置。
-- 拖动窗口靠近屏幕左右边缘时会自动贴齐。向屏幕内反向拖动时，窗口立即跟随鼠标。
-- 可选择切换到其他程序时自动隐藏。Windows 锁屏、断开本地或远程会话时隐藏窗口。
-- 设置中可开启托盘恢复入口。显示快捷键被禁用或发生冲突时，程序会自动启用托盘入口。右击托盘图标可以恢复工具栏并打开设置。
-- 隐藏约 10 秒后尝试挂起 WebView，运行时拒绝时稍后重试，恢复时唤醒。
-- 默认 `Ctrl + Alt + B` 隐藏/恢复顶部工具栏。
-- 默认 `Ctrl + Alt + M` 静音/恢复声音。
-- 默认 `Ctrl + Alt + F` 进入/退出清爽模式，只隐藏页面装饰并保留抖音原生播放器布局。
-- 默认 `Ctrl + Alt + S` 进入/退出迷你小窗。首次进入时窗口默认缩到 340×600 并停靠当前屏幕右下角，可自由拖动和缩放。
-- 清爽布局健康检查异常时回退标准布局并显示提示，可在「设置 → 页面」中点击「重新应用页面样式」重试。
-- 在「设置 → 快捷键」中可分别录入显示程序、显示工具栏、静音、清爽模式和迷你小窗的组合键。按 Del 可禁用，按 Esc 可取消录入。程序会检测重复、被占用或系统保留的组合键。
-- 开启直播自动横屏后，直播页与推荐页直播弹层都会尝试切换横屏。迷你小窗优先于直播自动横屏。
-- 直播时隐藏顶部主播栏、底部礼物栏、右侧聊天区，并扩展播放器。
-- 普通窗口、直播横屏窗口和迷你小窗分别保存最后的位置与大小。
-- 在「设置 → 数据」中可以打开本地数据目录、恢复程序默认设置，或经二次确认后清除登录和网页缓存。
-- 启动时通过 `LawmanMuhei/boniu` 的 GitHub Releases 检查更新。在「设置 → 数据」中点击「下载并安装」后，程序会校验 SHA-256、架构和版本，备份设置和旧 EXE。新版启动检查失败时尝试恢复旧程序和设置。
-- 2.0 数据目录下的 `Updates` 存放更新助手，`Backups` 保留最近三份更新前的设置备份，`logs\update-install.log` 记录安装结果。更新程序在当前 EXE 所在目录暂存下载文件和旧 EXE 备份。
+Windows 可能将未签名的程序显示为“未知发布者”。在下载目录打开 PowerShell，运行与所下载版本对应的命令，将结果中的 `Hash` 与对应校验文件里的 SHA-256 值进行比对。
 
-## 系统要求
+```powershell
+Get-FileHash .\BoniuMoyu.exe -Algorithm SHA256
+Get-FileHash .\BoniuMoyu-x86.exe -Algorithm SHA256
+```
 
-- Windows 10 / Windows 11，支持 64 位和 32 位系统。
-- Microsoft Edge WebView2 Runtime。若提示缺少浏览器运行时，请安装 WebView2 Evergreen Runtime 后重新启动程序。
+</details>
 
-## 构建
+## 快速上手
 
-### Rust 原生程序
+1. **移动和缩放**　拖动顶部工具栏的空白处移动窗口，拖动边框调整大小。窗口默认置顶，点击图钉即可取消置顶。
+2. **让窗口一直显示**　首次使用时，鼠标移出窗口会触发自动隐藏。想边打字边看视频，点击齿轮，在「设置 → 窗口」关闭「鼠标移出自动隐藏」。
+3. **找回窗口**　按 `Ctrl + Alt + D`，或再次双击同一个 EXE。启用「托盘恢复入口」后，也可以双击托盘图标。点击窗口右上角的关闭按钮会退出程序。
 
-源码位于 `rust/`，版本号取自 `rust/Cargo.toml`。请准备 Rust MSVC 工具链、MSVC 链接器和 Windows SDK。构建 x86 版本前，需要安装 `i686-pc-windows-msvc` 目标。在项目根目录使用 PowerShell 7 运行下列命令。
+| 默认快捷键 | 操作 |
+| --- | --- |
+| `Ctrl + Alt + D` | 隐藏或显示窗口 |
+| `Ctrl + Alt + B` | 隐藏或显示顶部工具栏 |
+| `Ctrl + Alt + M` | 静音或恢复声音 |
+| `Ctrl + Alt + F` | 切换清爽模式 |
+| `Ctrl + Alt + S` | 切换迷你小窗 |
+
+在「设置 → 快捷键」中点击对应操作，再按下新组合键。按 `Esc` 取消录入，按 `Del` 禁用。程序会提示重复、已被占用或系统保留的组合键。
+
+显示窗口的快捷键不可用时，程序会自动启用托盘入口，并暂停鼠标移出隐藏。右击托盘图标，选择「恢复工具栏并打开设置」即可重新分配快捷键。
+
+## v2.0.2 有哪些改进
+
+- **微调隐藏延迟**　在「设置 → 窗口」中，用 `−` 和 `+` 每次调整 50 毫秒，范围为 50～3000 毫秒。默认值为 100 毫秒，也可以直接选 0.1、0.3 或 0.5 秒。
+- **找回窗口位置**　普通窗口、迷你小窗和直播横屏分别记住位置、大小和屏幕缩放比例。点击「设置 → 窗口 → 恢复窗口位置」，或右击托盘图标选择「恢复窗口位置」，即可将窗口移回主屏幕中央。
+- **减少后台占用**　隐藏约 10 秒后，程序会尝试挂起网页。若网页仍在运行，隐藏约 60 秒后会请求 WebView2 降低内存占用。恢复时会检查视频源，避免误播隐藏期间换上的新视频。
+- **恢复异常页面**　遇到临时网络故障，程序会依次等待 2、5、12 秒重试，检测到重新联网时也会尝试加载。持续白屏或 WebView2 进程异常退出时，程序会尝试恢复页面。仍然加载失败时，可点击工具栏的刷新按钮。
+- **自动恢复设置**　设置文件损坏时，程序会保留原文件，优先读取上次有效的设置，再尝试升级前的备份。
+- **查看更新进度**　「设置 → 数据」会显示下载进度。遇到临时网络错误时，更新程序会自动重试一次。
+
+## 调整小窗和播放方式
+
+将鼠标停在工具栏按钮上，可以查看按钮用途和已启用的快捷键。点击齿轮打开深色设置面板，点击返回按钮回到视频。
+
+### 隐藏与贴边
+
+在「设置 → 窗口」选择适合自己的隐藏方式。
+
+- **鼠标移出自动隐藏**　鼠标离开窗口边缘的缓冲区后开始计时。按住鼠标按键或拖动窗口时，程序会重置计时。
+- **贴边自动隐藏**　开启后，把普通窗口或直播横屏窗口拖到屏幕左侧或右侧，松手收起。将鼠标移到原窗口所在的那段边缘，稍停即可唤回。移开鼠标会再次收起，拖离边缘即可解除贴边。跨屏移动时，鼠标在两块屏幕的交界处需要多停留片刻才会唤回。
+- **失去焦点时隐藏**　开启后，切换到其他应用时自动隐藏窗口。Windows 锁屏、本地或远程会话断开时，程序也会隐藏窗口。
+
+窗口靠近屏幕左右边缘时会自动贴齐。开启贴边自动隐藏后，鼠标移出选项会变灰。关闭贴边模式后，程序会恢复先前的鼠标移出设置。
+
+### 迷你小窗、直播和清爽模式
+
+- **迷你小窗**　首次切换时，窗口以 340 × 600 的默认大小停靠在当前屏幕右下角，可自由移动和缩放。迷你模式优先于直播自动横屏，使用期间会暂停贴边收起。
+- **直播自动横屏**　在「设置 → 窗口」开启后，进入直播间或打开推荐页的直播弹层时自动横屏，退出直播后恢复普通窗口。拖动期间会等到松手再切换。直播布局会收起主播栏、礼物栏和聊天区，给画面留出更多空间。
+- **清爽模式**　保留抖音原生播放器布局，减少页面装饰。也可以在「设置 → 页面」单独隐藏左侧导航栏、顶部搜索栏或右侧互动区。登录、搜索和查看评论时，程序会调整样式，给操作面板留出空间。
+
+如果清爽模式下的播放器布局异常，程序会逐步减少样式调整，必要时恢复标准布局。可在「设置 → 页面」点击「重新应用页面样式」重试。
+
+## 升级与本地数据
+
+**应用内更新**　程序启动时自动检查 GitHub Releases。打开「设置 → 数据」可查看当前版本和架构，手动检查更新，或在发现新版后点击「下载并安装」。更新时请确保 EXE 所在目录可写。
+
+安装前，程序会校验 SHA-256、架构和版本，并备份旧程序和设置。若新版启动检查失败，更新助手会尝试恢复旧程序和设置。
+
+**从 1.x 迁移**　先退出旧版，再运行 2.x。首次使用需要重新登录抖音并设置偏好。旧版数据保存在 `%LOCALAPPDATA%\MiniViewWebView2`。
+
+<details>
+<summary>查看数据位置、恢复默认设置或清除登录</summary>
+
+点击「设置 → 数据 → 打开本地数据目录」可进入 `%LOCALAPPDATA%\BoniuNative`。
+
+| 文件或目录 | 内容 |
+| --- | --- |
+| `UserData\` | 抖音登录状态和网页缓存 |
+| `settings.json` | 窗口、快捷键和页面偏好 |
+| `settings.last-good.json` | 最近一次有效的设置副本 |
+| `Backups\` | 最近三份升级前的设置备份 |
+| `Updates\` | 更新助手 |
+| `logs\update-install.log` | 更新安装日志 |
+
+「恢复程序默认设置」会重置窗口、快捷键和页面偏好，保留抖音登录状态。「清除登录和网页缓存」需要二次确认，完成后需重新登录。
+
+</details>
+
+程序只允许通过 HTTPS 打开 `douyin.com` 及其子域名下的页面。隐藏窗口后程序仍在运行，任务管理器、系统管理工具、录屏或审计软件仍可能记录程序活动。
+
+## 构建与测试
+
+<details>
+<summary>从源码构建 x64 和 x86 程序</summary>
+
+源码位于 [rust/](rust/)，版本号取自 [Cargo.toml](rust/Cargo.toml)。准备 Rust MSVC 工具链、MSVC 链接器和 Windows SDK，按需安装 `x86_64-pc-windows-msvc` 和 `i686-pc-windows-msvc` 目标。在项目根目录使用 PowerShell 7 运行以下命令。
 
 ```powershell
 .\rust\build.ps1 -Platform x64
 .\rust\build.ps1 -Platform x86
 ```
 
-生成的本地程序位于 `artifacts\native\x64\boniu-native.exe` 和 `artifacts\native\x86\boniu-native.exe`。
+本地程序分别输出到 `artifacts\native\x64\boniu-native.exe` 和 `artifacts\native\x86\boniu-native.exe`。
 
-### 生成分发文件
+窗口和设置见 [window.rs](rust/src/window.rs) 和 [window/](rust/src/window/)，网页适配见 [browser.rs](rust/src/browser.rs) 和 [page.js](rust/src/page.js)，更新逻辑见 [update.rs](rust/src/update.rs) 和 [update/](rust/src/update/)。应用图标使用 [SVG 源文件](assets/boniu-moyu-icon.svg) 和 [多尺寸 ICO](assets/boniu-moyu.ico)。历史资料见 [docs/](docs/)。
 
-```powershell
-.\scripts\build.ps1 -Platform x64
-.\scripts\build.ps1 -Platform x86
-```
+</details>
 
-64 位输出为 `dist\波妞摸鱼.exe`，32 位输出为 `dist\波妞摸鱼-x86.exe`。如需签名，可设置 `BONIU_SIGN_PFX` 和 `BONIU_SIGN_PASSWORD`，或用 `BONIU_SIGN_THUMBPRINT` 指定证书存储中的证书。传入 `-RequireSigning` 可将签名设为构建成功的必要条件。
-
-使用 `-WhatIf` 在本地构建并打包两个架构的发布文件，跳过 GitHub 上传。
-
-```powershell
-.\scripts\publish.ps1 -Version 2.0.1 -Notes '更新说明' -WhatIf
-```
-
-脚本从 `dist\` 中选取 `BoniuMoyu.exe`、`BoniuMoyu-x86.exe` 及各自的 `.sha256` 校验文件，共四个发布附件。
-
-应用图标源文件位于 `assets\boniu-moyu-icon.svg`，构建时使用包含 16 至 256 像素尺寸的 `assets\boniu-moyu.ico`。
-
-## 验证与维护
+<details>
+<summary>检查版本、运行回归测试和本地视频性能测试</summary>
 
 ```powershell
 .\scripts\check-version.ps1
@@ -88,27 +135,49 @@
 .\scripts\test.ps1 -Platform x86
 ```
 
-`check-version.ps1` 核对版本信息。`test.ps1` 运行指定架构的 Rust 单元测试，并使用隔离数据目录和本地测试页验证直播窗口。测试期间会短暂显示窗口。
+`check-version.ps1` 核对版本信息。`test.ps1` 运行 Rust 单元测试，并在隔离数据目录中用本地测试页验证直播横竖屏切换。测试期间会短暂显示窗口。
 
-### 本地视频性能测试
-
-将示例路径替换为本机短 MP4 文件的路径，建议文件小于 750 KiB。先构建同一架构的测试程序，再运行性能测试。
+测量视频播放和窗口显隐性能时，先构建同一架构的测试程序，再将示例路径替换为本机的短 MP4 文件，建议小于 750 KiB。
 
 ```powershell
 .\rust\build.ps1 -Platform x64 -Benchmark
 .\rust\bench\compare.ps1 -Platform x64 -Video 'D:\video\sample.mp4'
 ```
 
-可在第二条命令后加 `-PlaybackSeconds 1800` 进行 30 分钟播放测试。测试只运行 Rust 程序，报告以 JSON 数组写入 `artifacts\native\run-<架构>-<随机标识>\report.json`。报告记录首帧时间、播放和挂起时的 CPU 与内存、丢帧情况，以及隐藏和恢复耗时。进程组统计包含 WebView2。CPU 占用率按整机逻辑核数归一化，内存取各进程的专用字节数，单位为 MiB。
+可在第二条命令后加 `-PlaybackSeconds 1800` 采样 30 分钟。报告写入 `artifacts\native\run-<架构>-<随机标识>\report.json`，包含首帧、丢帧、显隐耗时、播放和挂起时的 CPU 与内存数据。进程组包含 WebView2，CPU 按整机逻辑核数归一化，内存取进程专用字节数，单位为 MiB。
 
-真实抖音播放、直播互动、多显示器切换、系统锁屏、托盘操作和实际更新安装需要另行实机验证。
+真实抖音播放、直播互动、多显示器切换、系统锁屏、托盘操作和更新安装需另行实机验证。
 
-窗口和设置代码位于 `rust/src/window.rs` 和 `rust/src/window/`，网页适配见 `rust/src/browser.rs` 和 `rust/src/page.js`，更新逻辑见 `rust/src/update.rs` 和 `rust/src/update/`。`docs/` 保存历史资料。
+</details>
 
-## 隐私边界
+<details>
+<summary>生成分发文件与本地发布包</summary>
 
-该程序只让窗口从桌面和任务栏中消失，不能对系统管理员、任务管理器、远程管理、屏幕录制或进程审计隐藏。
+```powershell
+.\scripts\build.ps1 -Platform x64
+.\scripts\build.ps1 -Platform x86
+```
+
+构建产物为 `dist\波妞摸鱼.exe` 和 `dist\波妞摸鱼-x86.exe`。签名可通过环境变量 `BONIU_SIGN_PFX` 和 `BONIU_SIGN_PASSWORD` 配置，也可用 `BONIU_SIGN_THUMBPRINT` 指定证书。传入 `-RequireSigning` 可要求构建产物必须通过签名验证。
+
+以下命令使用 `-WhatIf` 在本地生成两个架构的发布附件，跳过 GitHub 上传。
+
+```powershell
+.\scripts\publish.ps1 -Version 2.0.2 -Notes '更新说明' -WhatIf
+```
+
+发布附件共四个，分别为 `BoniuMoyu.exe`、`BoniuMoyu-x86.exe` 及各自的 `.sha256` 校验文件，均位于 `dist\`。
+
+</details>
+
+## 免责声明
+
+- 本项目由独立开发者维护，与抖音及其运营方无关联。抖音及相关商标、网页内容和服务归相应权利人所有。
+- 请遵守适用法律法规、抖音平台规则，以及所在单位或组织的设备和网络使用规定，并自行合理安排使用时间。用户应对自己的账号操作、观看内容及使用行为负责。
+- 抖音网页、平台规则和 WebView2 运行时的变化可能影响登录、播放、页面适配及自动更新。软件的可用性、兼容性和持续维护均无法保证。请妥善保管账号信息，并在重要操作前备份本地数据。
+- 隐藏功能仅影响桌面窗口的显示。程序进程和网络活动仍可能被任务管理器、系统管理工具、录屏或审计软件记录。请根据实际使用环境评估隐私需求。
+- 本软件按“现状”提供。在适用法律允许的范围内，作者和贡献者不提供任何明示或默示担保，也不对使用本软件引起的损失承担责任。具体担保与责任条款以 [MIT 许可证](LICENSE) 为准。
 
 ## 开源许可
 
-本项目采用 [MIT License](LICENSE) 开源。抖音及其商标、网页内容与服务归相应权利人所有，本项目与抖音官方无关联。
+本项目采用 [MIT 许可证](LICENSE)。波妞摸鱼由独立开发者维护，与抖音官方无关联。抖音商标、网页内容和服务归相应权利人所有。

@@ -1,6 +1,6 @@
-use crate::{browser::{self, Browser}, config::Config, hotkey::{self, Hotkeys}, update::Updates};
+use crate::{browser, config::Config, hotkey::{self, Hotkeys}, update::Updates};
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
@@ -34,10 +34,11 @@ const INACTIVE: u32 = WM_APP + 2;
 const AUTOHIDE_TIMER: usize = 1;
 const SAVE_TIMER: usize = 4;
 const SUSPEND_TIMER: usize = 3;
+const MEMORY_TIMER: usize = 8;
+const MEMORY_IDLE_MS: u32 = 60000;
 const GRACE_MS: u64 = 2200;
 const SUSPEND_MS: u32 = 10000;
 const OUTSIDE_MARGIN: i32 = 18;
-const DOCK_POLL_MS: u32 = 60;
 const SNAP_DISTANCE: i32 = 16;
 const REVEAL_BAND: i32 = 4;
 const REVEAL_PADDING: i32 = 8;
@@ -51,7 +52,7 @@ pub(crate) fn current() -> Option<Rc<App>> { APP.with_borrow(Clone::clone) }
 
 pub struct App {
     pub hwnd: HWND,
-    pub browser: OnceCell<Browser>,
+    pub browser: browser::Session,
     pub config: RefCell<Config>,
     pub settings_open: Cell<bool>,
     pub visible: Cell<bool>,
@@ -62,11 +63,16 @@ pub struct App {
     pub updates: Updates,
     pub(crate) recovery: Recovery,
     config_dir: PathBuf,
+    can_save: bool,
+    config_notice: Cell<&'static str>,
     settings: settings::Settings,
     mode: Cell<Mode>,
     dock_side: Cell<Option<Side>>,
     dock_anchor: Cell<Option<RECT>>,
     reveal_armed: Cell<bool>,
+    reveal_since: Cell<Option<Instant>>,
+    pointer_interval: Cell<u32>,
+    applying_bounds: Cell<bool>,
     leave_since: Cell<Option<Instant>>,
     grace_until: Cell<Instant>,
     moving: Cell<bool>,
@@ -78,19 +84,22 @@ pub struct App {
 }
 
 impl App {
-    fn new(hwnd: HWND, icon: HICON, mut config: Config, config_dir: PathBuf) -> Self {
+    fn new(hwnd: HWND, icon: HICON, mut config: Config, config_dir: PathBuf,
+        notice: &'static str, can_save: bool) -> Self {
         let hotkeys = Hotkeys::new(hwnd, benchmarking(), &config.shortcuts);
         config.chrome_hidden &= hotkeys.available(1);
         let updates = Updates::default();
         let recovery = Recovery::new(icon);
         let mode = Mode::for_page(&config, false);
         let app = Self {
-            hwnd, browser: OnceCell::new(), config: RefCell::new(config),
+            hwnd, browser: browser::Session::default(), config: RefCell::new(config),
             settings_open: Cell::new(false), visible: Cell::new(true), live: Cell::new(false),
             fallback_active: Cell::new(false), toolbar: Toolbar::new(), hotkeys, updates,
             recovery, config_dir, settings: settings::Settings::default(),
+            can_save, config_notice: Cell::new(notice),
             mode: Cell::new(mode), dock_side: Cell::new(None), dock_anchor: Cell::new(None),
             reveal_armed: Cell::new(false), leave_since: Cell::new(None),
+            reveal_since: Cell::new(None), pointer_interval: Cell::new(0), applying_bounds: Cell::new(false),
             grace_until: Cell::new(Instant::now() + Duration::from_millis(GRACE_MS)),
             moving: Cell::new(false), dirty: Cell::new(false), clearing: Cell::new(false), error: RefCell::default(),
             #[cfg(feature = "benchmark")]
@@ -125,8 +134,13 @@ impl App {
         }
     }
 
-    pub fn navigation_finished(&self, success: bool) {
-        self.toolbar.status.set(if success { "" } else { "加载失败，点击刷新" });
+    pub fn browser_replacing(&self) {
+        if self.clearing.get() { self.data_cleared(false); }
+        self.fallback_active.set(false);
+    }
+
+    pub fn browser_status(&self, status: &'static str) {
+        self.toolbar.status.set(status);
         self.redraw();
     }
 
@@ -140,7 +154,7 @@ impl App {
 
     pub fn live_changed(&self, live: bool) {
         if self.live.replace(live) == live { return; }
-        self.resize_mode();
+        if !self.moving.get() { self.resize_mode(); }
         self.redraw();
     }
 
@@ -153,9 +167,16 @@ impl App {
 
     pub fn sync_visibility(&self) {
         if let Some(browser) = self.browser.get() {
-            if let Err(error) = browser.show(self) { self.fail(error); }
+            if let Err(error) = browser.show(self) { self.browser.problem(self, error); }
         }
+        self.browser.visibility_changed(self);
         self.arm_suspend_timer();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), MEMORY_TIMER);
+            if !self.page_visible() {
+                SetTimer(Some(self.hwnd), MEMORY_TIMER, MEMORY_IDLE_MS, None);
+            }
+        }
     }
 
     pub fn retry_suspend(&self) { self.arm_suspend_timer(); }
@@ -168,7 +189,7 @@ impl App {
     }
 
     fn schedule_save(&self) {
-        if !persistence_enabled() { return; }
+        if !self.can_save || !persistence_enabled() { return; }
         self.dirty.set(true);
         unsafe { SetTimer(Some(self.hwnd), SAVE_TIMER, 350, None); }
     }
@@ -201,7 +222,7 @@ impl App {
             let top = if self.toolbar_visible() { self.toolbar.height() + i32::from(fixture) } else { grip };
             let bounds = RECT { left: grip, top, right: client.right - grip, bottom: client.bottom - grip };
             if bounds.right > bounds.left && bounds.bottom > bounds.top {
-                if let Err(error) = browser.resize(bounds, client.right) { self.fail(error); }
+                if let Err(error) = browser.resize(bounds, client.right) { self.browser.problem(self, error); }
             }
         }
         self.redraw();
@@ -210,6 +231,11 @@ impl App {
     fn set_settings(&self, open: bool) {
         if self.settings_open.replace(open) == open { return; }
         if open {
+            let notice = self.config_notice.get();
+            if !notice.is_empty() {
+                self.settings.notice(notice);
+                if self.can_save { self.config_notice.set(""); }
+            }
             self.sync_visibility();
             unsafe { let _ = SetFocus(Some(self.hwnd)); }
             self.redraw();
@@ -232,10 +258,11 @@ impl App {
     }
 
     pub fn action(&self, action: Action) -> Result<()> {
+        self.toolbar.hide_hint();
         match action {
             Action::Reload => {
                 if self.settings_open.get() { self.set_settings(false); }
-                if let Some(browser) = self.browser.get() { browser.reload()?; }
+                self.browser.refresh(self);
             }
             Action::Back if self.settings_open.get() => self.set_settings(false),
             Action::Back => if let Some(browser) = self.browser.get() { browser.back()?; },
@@ -281,7 +308,11 @@ impl App {
     }
 
     fn dispatch(&self, action: Action) {
-        if let Err(error) = self.action(action) { self.fail(error); }
+        if let Err(error) = self.action(action) {
+            if matches!(action, Action::Back | Action::Mute | Action::Clean) {
+                self.browser.problem(self, error);
+            } else { self.fail(error); }
+        }
     }
 
     fn handle_settings(&self, command: settings::Command) {
@@ -302,6 +333,7 @@ impl App {
                 } { self.settings.notice("打开本地数据目录失败"); }
             }
             Reset => self.reset_config(),
+            ResetPosition => self.reset_position(),
             ClearData => {
                 if !self.clearing.replace(true) {
                     self.settings.notice("正在清除登录和网页缓存…");
@@ -393,7 +425,7 @@ impl App {
     }
 }
 
-fn benchmarking() -> bool {
+pub(crate) fn benchmarking() -> bool {
     #[cfg(feature = "benchmark")]
     { crate::benchmark::enabled() }
     #[cfg(not(feature = "benchmark"))]
@@ -427,24 +459,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_SIZE | WM_MOVE => {
             if msg == WM_SIZE { app.layout(); }
             else if let Some(browser) = app.browser.get() { browser.moved(); }
-            if !app.moving.get() { app.remember(); }
+            if !app.moving.get() && !app.applying_bounds.get() { app.remember(); }
         }
-        WM_DPICHANGED => {
-            app.set_bounds(*(lp.0 as *const RECT));
+        WM_DPICHANGED if lp.0 != 0 => {
+            if !app.applying_bounds.get() { app.dpi_changed(*(lp.0 as *const RECT)); }
             app.layout();
         }
-        WM_DISPLAYCHANGE => app.fit_window(),
+        WM_DISPLAYCHANGE => app.display_changed(),
+        WM_SETTINGCHANGE if wp.0 == SPI_SETWORKAREA.0 as usize => app.display_changed(),
         WM_ACTIVATEAPP if wp.0 == 0 => {
             // Defer the transition until Win32 has finished changing focus.
             let _ = PostMessageW(Some(hwnd), INACTIVE, WPARAM(0), LPARAM(0));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         INACTIVE if GetForegroundWindow() != hwnd => app.deactivate(),
-        WM_ENTERSIZEMOVE => { app.moving.set(true); app.arm_pointer_timer(); }
+        WM_ENTERSIZEMOVE => {
+            app.toolbar.hide_hint();
+            app.moving.set(true);
+            app.arm_pointer_timer();
+        }
         WM_MOVING if lp.0 != 0 => {
             let rect = &mut *(lp.0 as *mut RECT);
             let current = app.current_bounds().unwrap_or(*rect);
-            Side::snap(rect, current, geometry::work_area(*rect), app.toolbar.scale(SNAP_DISTANCE));
+            let area = geometry::work_area(*rect);
+            if !Side::crossing(*rect, area) {
+                Side::snap(rect, current, area, app.toolbar.scale(SNAP_DISTANCE));
+            }
             return LRESULT(1);
         }
         WM_EXITSIZEMOVE => app.dock_end(),
@@ -468,7 +508,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
         }
         WM_MOUSEWHEEL if app.settings_open.get() => app.settings.wheel(&app, (wp.0 >> 16) as i16),
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED | MOUSE_LEAVE => {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED | MOUSE_LEAVE | toolbar::MOUSE_HOVER => {
             let pos = point(lp);
             if app.settings_open.get() {
                 if let Some(command) = app.settings.mouse(&app, msg, pos) { app.handle_settings(command); }
@@ -485,6 +525,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = KillTimer(Some(hwnd), SUSPEND_TIMER);
             if let Some(browser) = app.browser.get() { browser.suspend(&app); }
         }
+        WM_TIMER if wp.0 == MEMORY_TIMER => {
+            let _ = KillTimer(Some(hwnd), MEMORY_TIMER);
+            if let Some(browser) = app.browser.get().filter(|_| !app.page_visible()) { browser.low_memory(true); }
+        }
+        WM_TIMER if wp.0 == browser::RETRY_PAGE => app.browser.retry(&app),
+        browser::NETWORK_CHANGED => app.browser.network_changed(&app),
         WM_TIMER if wp.0 == recovery::RETRY_SESSION => app.recovery.register_session(hwnd),
         WM_TIMER if wp.0 == recovery::RETRY_TRAY => app.update_tray(),
         #[cfg(feature = "benchmark")]
@@ -494,7 +540,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_WTSSESSION_CHANGE if matches!(wp.0 as u32, WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT) => app.hide(),
         WM_QUERYENDSESSION => { app.save(); return LRESULT(1); }
         WM_CLOSE => {
+            app.toolbar.hide_hint();
             app.save();
+            app.browser.close(&app);
             app.hotkeys.unregister_all();
             app.recovery.dispose(hwnd);
             let _ = DestroyWindow(hwnd);
@@ -502,7 +550,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_DESTROY => PostQuitMessage(0),
         crate::update::FINISHED => {
             if app.updates.finish() { app.dispatch(Action::Close); }
-            else { app.redraw(); }
+            else { app.settings.update_changed(&app); }
         }
         recovery::TRAY => app.tray_event(lp.0 as u32),
         _ if msg != 0 && msg == app.recovery.taskbar_created => { app.recovery.installed.set(false); app.update_tray(); }
@@ -514,7 +562,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 pub fn run() -> Result<()> {
     let Some(singleton) = Instance::enter()? else { return Ok(()) };
     let dir = Config::directory().ok_or_else(|| Error::new(E_FAIL, "无法定位本地应用数据目录"))?;
-    let mut config = Config::load(&dir);
+    let (mut config, notice, can_save) = Config::load_with_recovery(&dir);
     if benchmarking() {
         config.auto_hide = false;
         #[cfg(feature = "benchmark")]
@@ -540,7 +588,7 @@ pub fn run() -> Result<()> {
             initial.left, initial.top, initial.right - initial.left, initial.bottom - initial.top,
             None, None, Some(instance), None,
         )?;
-        let app = Rc::new(App::new(hwnd, class.hIcon, config, dir));
+        let app = Rc::new(App::new(hwnd, class.hIcon, config, dir, notice, can_save));
         APP.with_borrow_mut(|slot| *slot = Some(app.clone()));
         #[cfg(feature = "benchmark")]
         if crate::benchmark::douyin_smoke() {
@@ -553,7 +601,7 @@ pub fn run() -> Result<()> {
         app.layout();
         #[cfg(feature = "benchmark")]
         crate::benchmark::record(&format!("window:{}", hwnd.0 as usize));
-        if let Err(error) = browser::start() { app.fail(error); }
+        app.browser.start(&app);
         let pump = singleton.pump(&app);
         APP.with_borrow_mut(Option::take);
         pump?;
